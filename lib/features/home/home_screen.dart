@@ -41,6 +41,7 @@ class HomeScreen extends ConsumerWidget {
         onRefresh: () async {
           ref.invalidate(trendingProvider);
           ref.invalidate(madeForYouProvider);
+          ref.read(recentsNonceProvider.notifier).state++;
           for (final f in _feeds) {
             ref.invalidate(categoryFeedProvider(f.query));
           }
@@ -49,26 +50,12 @@ class HomeScreen extends ConsumerWidget {
           slivers: [
             const SliverToBoxAdapter(child: _Greeting()),
 
-            // Recently played — a clean horizontal carousel. Reading a
-            // one-shot snapshot per build (not live-reordering on tap)
-            // so tapping a card doesn't reshuffle the row under your
-            // finger, which was the confusing "clicked X, Y highlights"
-            // behaviour.
+            // Recently played — snapshotted once per session so tapping
+            // a card doesn't reorder the row under your finger (that
+            // live-reshuffle was the confusing "clicked X, Y jumps"
+            // behaviour). Refreshes on pull-to-refresh.
             SliverToBoxAdapter(
-              child: ValueListenableBuilder(
-                valueListenable: Hive.box<Track>('history').listenable(),
-                builder: (_, __, ___) {
-                  final history =
-                      ref.read(libraryProvider).history.take(12).toList();
-                  if (history.isEmpty) return const SizedBox.shrink();
-                  return _Carousel(
-                    title: 'Recently played',
-                    tracks: history,
-                    currentTrackId: currentTrack?.id,
-                    ref: ref,
-                  );
-                },
-              ),
+              child: _RecentlyPlayed(currentTrackId: currentTrack?.id, ref: ref),
             ),
 
             // Browse / mood tiles
@@ -309,6 +296,46 @@ class _Greeting extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Recently played — snapshots the history list so it stays stable
+/// while you interact with it (tapping a card records a play, which
+/// would otherwise reorder history and reshuffle this row). Re-snaps
+/// only when the pull-to-refresh nonce changes.
+class _RecentlyPlayed extends ConsumerStatefulWidget {
+  final String? currentTrackId;
+  final WidgetRef ref;
+  const _RecentlyPlayed({required this.currentTrackId, required this.ref});
+
+  @override
+  ConsumerState<_RecentlyPlayed> createState() => _RecentlyPlayedState();
+}
+
+class _RecentlyPlayedState extends ConsumerState<_RecentlyPlayed> {
+  late List<Track> _snapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapshot = ref.read(libraryProvider).history.take(12).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Re-snapshot on pull-to-refresh.
+    ref.listen(recentsNonceProvider, (_, __) {
+      setState(() {
+        _snapshot = ref.read(libraryProvider).history.take(12).toList();
+      });
+    });
+    if (_snapshot.isEmpty) return const SizedBox.shrink();
+    return _Carousel(
+      title: 'Recently played',
+      tracks: _snapshot,
+      currentTrackId: widget.currentTrackId,
+      ref: widget.ref,
     );
   }
 }

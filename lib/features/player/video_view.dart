@@ -55,6 +55,27 @@ class _VideoViewState extends ConsumerState<VideoView> {
   Timer? _syncTimer;
   StreamSubscription<ProgressData>? _progressSub;
 
+  /// Default to 360p — loads fast on mobile data and stays smooth on
+  /// low-end phones. The user can bump it up via the tap-to-reveal
+  /// resolution picker.
+  int _preferredHeight = 360;
+
+  /// The resolution options we surface in the picker. 360p is the
+  /// default; 720p is the ceiling for the two-player sync approach
+  /// (higher just costs bandwidth without a real quality win on a
+  /// phone screen).
+  static const List<int> _resOptions = [360, 480, 720];
+
+  /// Tap-to-reveal overlay state. Controls (resolution picker +
+  /// fullscreen button) are hidden until the user taps the video,
+  /// then auto-hide after 3 s.
+  bool _showControls = false;
+  Timer? _hideTimer;
+
+  /// Guards against overlapping reloads when the user taps several
+  /// resolutions quickly.
+  bool _switchingRes = false;
+
   @override
   void initState() {
     super.initState();
@@ -97,7 +118,10 @@ class _VideoViewState extends ConsumerState<VideoView> {
       }
 
       final source = ref.read(youtubeSourceProvider);
-      final url = await source.resolveVideoOnlyUrl(widget.videoId);
+      final url = await source.resolveVideoOnlyUrl(
+        widget.videoId,
+        preferredHeight: _preferredHeight,
+      );
       final controller = VideoPlayerController.networkUrl(
         Uri.parse(url),
         httpHeaders: const {
@@ -177,10 +201,14 @@ class _VideoViewState extends ConsumerState<VideoView> {
   ///     it catch up on its own instead of stacking seeks).
   void _startSyncLoop() {
     _syncTimer?.cancel();
-    _syncStartedAt = DateTime.now();
     final handler = ref.read(audioHandlerProvider);
     _progressSub = handler.progressStream.listen((_) {});
-    _syncTimer = Timer.periodic(const Duration(milliseconds: 250), (_) async {
+    // Check twice a second, but only *correct* when the video has
+    // drifted a lot (>900 ms). Frequent small seeks were the cause of
+    // the stutter/lag — each seekTo re-buffers a frame. A slow ~sub-
+    // second drift over a song is imperceptible; we only step in when
+    // it becomes obvious. Play/pause is still mirrored every tick.
+    _syncTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
       final controller = _controller;
       if (controller == null || !controller.value.isInitialized) return;
       if (controller.value.isBuffering) return;
@@ -197,11 +225,7 @@ class _VideoViewState extends ConsumerState<VideoView> {
       final videoMs = controller.value.position.inMilliseconds;
       final audioMs = audio.position.inMilliseconds;
       final drift = (videoMs - audioMs).abs();
-      final earlyPhase = _syncStartedAt != null &&
-          DateTime.now().difference(_syncStartedAt!) <
-              const Duration(seconds: 2);
-      final threshold = earlyPhase ? 150 : 300;
-      if (drift > threshold) {
+      if (drift > 900) {
         try {
           await controller.seekTo(audio.position);
         } catch (_) {}
@@ -209,8 +233,6 @@ class _VideoViewState extends ConsumerState<VideoView> {
       }
     });
   }
-
-  DateTime? _syncStartedAt;
 
   void _teardown() {
     _syncTimer?.cancel();
@@ -221,8 +243,42 @@ class _VideoViewState extends ConsumerState<VideoView> {
     _controller = null;
   }
 
+  /// Switch to a new resolution. Tears down the current controller and
+  /// reloads the video-only stream at [height]. Audio is the master
+  /// timeline, so `_load()` re-seeks the fresh video to the audio's
+  /// current position — playback continues without interruption.
+  Future<void> _changeResolution(int height) async {
+    if (_switchingRes || height == _preferredHeight) {
+      _resetHideTimer();
+      return;
+    }
+    _switchingRes = true;
+    setState(() {
+      _preferredHeight = height;
+      _initializing = true;
+      _error = null;
+    });
+    _teardown();
+    await _load();
+    _switchingRes = false;
+    _resetHideTimer();
+  }
+
+  void _revealControls() {
+    setState(() => _showControls = true);
+    _resetHideTimer();
+  }
+
+  void _resetHideTimer() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _showControls = false);
+    });
+  }
+
   @override
   void dispose() {
+    _hideTimer?.cancel();
     _teardown();
     widget.onPositionChange?.call(Duration.zero);
     final container = ProviderScope.containerOf(context, listen: false);
@@ -255,32 +311,85 @@ class _VideoViewState extends ConsumerState<VideoView> {
         borderRadius: BorderRadius.circular(12),
         child: Container(
           color: Colors.black,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              _content(),
-              // Fullscreen button (top-right)
-              Positioned(
-                top: 6,
-                right: 6,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.35),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: IconButton(
-                    tooltip: 'Fullscreen',
-                    iconSize: 20,
-                    padding: const EdgeInsets.all(6),
-                    constraints: const BoxConstraints(),
-                    icon: const Icon(Icons.fullscreen, color: Colors.white),
-                    onPressed: _openFullscreen,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              if (_showControls) {
+                setState(() => _showControls = false);
+                _hideTimer?.cancel();
+              } else {
+                _revealControls();
+              }
+            },
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _content(),
+                // Tap-to-reveal controls: resolution picker + fullscreen.
+                // Hidden until the user taps the video, auto-hide after 3s.
+                AnimatedOpacity(
+                  opacity: _showControls ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 200),
+                  child: IgnorePointer(
+                    ignoring: !_showControls,
+                    child: _controlsOverlay(),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _controlsOverlay() {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.28),
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Fullscreen — top-right.
+          Positioned(
+            top: 6,
+            right: 6,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.4),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: IconButton(
+                tooltip: 'Fullscreen',
+                iconSize: 20,
+                padding: const EdgeInsets.all(6),
+                constraints: const BoxConstraints(),
+                icon: const Icon(Icons.fullscreen, color: Colors.white),
+                onPressed: _openFullscreen,
+              ),
+            ),
+          ),
+          // Resolution picker — bottom-center.
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 8,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (final h in _resOptions) ...[
+                  _ResChip(
+                    label: '${h}p',
+                    selected: h == _preferredHeight,
+                    onTap: () => _changeResolution(h),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -310,6 +419,47 @@ class _VideoViewState extends ConsumerState<VideoView> {
       child: AspectRatio(
         aspectRatio: controller.value.aspectRatio,
         child: VideoPlayer(controller),
+      ),
+    );
+  }
+}
+
+/// A single resolution pill in the tap-to-reveal picker.
+class _ResChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _ResChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? Colors.white
+              : Colors.black.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: selected ? Colors.white : Colors.white38,
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.black : Colors.white,
+            fontSize: 12,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+          ),
+        ),
       ),
     );
   }

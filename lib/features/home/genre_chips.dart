@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
+import '../../data/models/track.dart';
 import '../../widgets/track_tile.dart';
 import '../../widgets/track_actions_sheet.dart';
 
@@ -124,7 +125,14 @@ class _GenreSheetState extends ConsumerState<_GenreSheet> {
   @override
   void initState() {
     super.initState();
-    _future = ref.read(youtubeSourceProvider).search(widget.genre.query);
+    _future = ref.read(youtubeSourceProvider).search(widget.genre.query).then(
+      (results) {
+        // Drop hour-long mixes / compilations so the genre list shows
+        // real songs, not 30-minute uploads.
+        final filtered = results.whereType<Track>().where(looksLikeASong).toList();
+        return filtered.isEmpty ? results : filtered;
+      },
+    );
   }
 
   @override

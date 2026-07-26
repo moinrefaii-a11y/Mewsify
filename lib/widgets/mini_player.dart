@@ -125,36 +125,23 @@ class MiniPlayer extends ConsumerWidget {
   void _openPlayer(BuildContext context) {
     Navigator.of(context).push(
       PageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.transparent,
-        transitionDuration: const Duration(milliseconds: 380),
-        reverseTransitionDuration: const Duration(milliseconds: 320),
+        // Opaque so the mini player + home aren't composited underneath
+        // during the animation (that overlap was the "old player still
+        // there" jank + extra GPU cost). A plain slide-up is lighter
+        // than the previous slide+scale+fade stack — smoother,
+        // especially in video mode where the player is already busy
+        // initialising the video.
+        opaque: true,
+        transitionDuration: const Duration(milliseconds: 300),
+        reverseTransitionDuration: const Duration(milliseconds: 250),
         pageBuilder: (_, __, ___) => const _DraggablePlayer(),
         transitionsBuilder: (_, animation, __, child) {
-          // Combined slide-up + subtle scale for the natural "grow"
-          // motion; opacity ramps in at the tail so the mini isn't
-          // fighting the full player for pixels mid-transition.
           final slide = Tween<Offset>(
             begin: const Offset(0, 1),
             end: Offset.zero,
           ).animate(CurvedAnimation(
               parent: animation, curve: Curves.easeOutCubic));
-          final scale = Tween<double>(begin: 0.94, end: 1.0).animate(
-              CurvedAnimation(parent: animation, curve: Curves.easeOutCubic));
-          return SlideTransition(
-            position: slide,
-            child: ScaleTransition(
-              scale: scale,
-              alignment: Alignment.bottomCenter,
-              child: FadeTransition(
-                opacity: CurvedAnimation(
-                  parent: animation,
-                  curve: const Interval(0.1, 1.0),
-                ),
-                child: child,
-              ),
-            ),
-          );
+          return SlideTransition(position: slide, child: child);
         },
       ),
     );

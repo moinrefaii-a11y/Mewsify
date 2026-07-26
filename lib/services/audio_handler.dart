@@ -216,6 +216,13 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
 
     _currentIndex = startIndex.clamp(0, _queue.length - 1);
+    // Show the chosen track in the UI IMMEDIATELY, before the ~1-2 s
+    // URL resolution, so the player/mini reflect what was tapped
+    // instead of the previously-playing song ("shows wrong song then
+    // plays the right one" fix).
+    if (_currentIndex < _queue.length) {
+      mediaItem.add(_queue[_currentIndex].toMediaItem());
+    }
     await _rebuildConcat(startAt: _currentIndex, initialResolveCount: 3);
     await _player.play();
     _persistQueue();
@@ -445,6 +452,10 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       ..add(seed);
     _currentIndex = 0;
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    // Reflect the tapped song in the UI instantly (before the URL
+    // resolve), so the player shows the right track immediately rather
+    // than the previously-playing one for a couple of seconds.
+    mediaItem.add(seed.toMediaItem());
     await _rebuildConcat(startAt: 0, initialResolveCount: 1);
     await _player.play();
     unawaited(_maybeAppendRelated());
@@ -467,11 +478,12 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       ..clear()
       ..addAll(box.values);
     _currentIndex = savedIndex.clamp(0, _queue.length - 1);
-    queue.add(_queue.map((t) => t.toMediaItem()).toList());
-    if (_currentIndex < _queue.length) {
-      mediaItem.add(_queue[_currentIndex].toMediaItem());
-    }
-    // Don't auto-play on restore — user has to hit play.
+    // Keep the queue in memory so the user CAN resume, but do NOT
+    // broadcast the now-playing MediaItem. Broadcasting it made the
+    // mini player appear on every app launch even though nothing was
+    // playing. The mini player should only show once the user actually
+    // starts playback (which sets mediaItem via _playIndex/skip).
+    // We intentionally skip both `queue.add(...)` and `mediaItem.add`.
   }
 
   Future<void> _persistQueue() async {
@@ -781,6 +793,8 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   @override
   Future<void> skipToQueueItem(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    // Show the tapped track immediately, before resolving.
+    mediaItem.add(_queue[index].toMediaItem());
     // If the concat doesn't yet have this index, resolve up to it.
     while (_concat.length <= index) {
       final idx = _concat.length;

@@ -44,6 +44,11 @@ final trendingProvider = FutureProvider<List<Track>>((ref) async {
   return filtered.isEmpty ? raw.take(25).toList() : filtered.take(25).toList();
 });
 
+/// Public alias so feature screens (e.g. the genre sheet) can reuse
+/// the same song-length filter.
+bool looksLikeASong(Track t, {bool requireKnownDuration = false}) =>
+    _looksLikeASong(t, requireKnownDuration: requireKnownDuration);
+
 /// Heuristic: keep normal-length songs, drop hour-long mixes and
 /// compilation/playlist uploads. For trending we also drop unknown
 /// (0) durations — those are usually live streams / premieres, not
@@ -114,7 +119,14 @@ final madeForYouProvider = FutureProvider<List<Track>>((ref) async {
 final categoryFeedProvider =
     FutureProvider.family<List<Track>, String>((ref, query) async {
   final yt = ref.watch(youtubeSourceProvider);
-  return yt.search(query, limit: 18);
+  final raw = await yt.search(query, limit: 30);
+  // Drop hour-long mixes / compilations / live radio so category rows
+  // show actual songs. Keep unknown-duration items (music-search
+  // results often omit duration) but still apply the title blocklist.
+  final filtered = raw
+      .where((t) => _looksLikeASong(t, requireKnownDuration: false))
+      .toList();
+  return (filtered.isEmpty ? raw : filtered).take(18).toList();
 });
 
 /// Live progress for the player UI.
@@ -128,6 +140,11 @@ final progressProvider = StreamProvider<ProgressData>((ref) {
 final isPlayingProvider = StreamProvider<bool>((ref) {
   return ref.watch(audioHandlerProvider).playingStream;
 });
+
+/// Bumped on pull-to-refresh so the "Recently played" row can re-take
+/// its snapshot on demand (it deliberately does NOT live-update, to
+/// avoid reshuffling under the user's finger when they tap a card).
+final recentsNonceProvider = StateProvider<int>((_) => 0);
 
 // --- Theme settings ---------------------------------------------------
 
