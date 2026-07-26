@@ -90,7 +90,12 @@ class _SplashOverlayState extends State<SplashOverlay>
             opacity: _fadeOut,
             child: IgnorePointer(
               child: RepaintBoundary(
-                child: DecoratedBox(
+                // Material ancestor gives Text a proper style context —
+                // without it the labels render with the yellow debug
+                // double-underline.
+                child: Material(
+                  color: const Color(0xFF050707),
+                  child: DecoratedBox(
                   decoration: const BoxDecoration(
                     gradient: RadialGradient(
                       center: Alignment(0, -0.1),
@@ -177,6 +182,7 @@ class _SplashOverlayState extends State<SplashOverlay>
                       ],
                     ),
                   ),
+                ),
                 ),
               ),
             ),

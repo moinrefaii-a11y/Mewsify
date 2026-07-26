@@ -38,35 +38,50 @@ final searchLoadingProvider = StateProvider<bool>((ref) => false);
 /// compilation uploads as "trending now".
 final trendingProvider = FutureProvider<List<Track>>((ref) async {
   final yt = ref.watch(youtubeSourceProvider);
-  final raw = await yt.trending(limit: 40);
-  final filtered = raw.where(_looksLikeASong).toList();
+  final raw = await yt.trending(limit: 50);
+  final filtered =
+      raw.where((t) => _looksLikeASong(t, requireKnownDuration: true)).toList();
   return filtered.isEmpty ? raw.take(25).toList() : filtered.take(25).toList();
 });
 
 /// Heuristic: keep normal-length songs, drop hour-long mixes and
-/// compilation/playlist uploads.
-bool _looksLikeASong(Track t) {
+/// compilation/playlist uploads. For trending we also drop unknown
+/// (0) durations — those are usually live streams / premieres, not
+/// songs.
+bool _looksLikeASong(Track t, {bool requireKnownDuration = true}) {
   final s = t.duration.inSeconds;
-  if (s > 0 && (s < 60 || s > 8 * 60)) return false;
-  final title = t.title.toLowerCase();
+  if (s == 0) return !requireKnownDuration;
+  if (s < 60 || s > 8 * 60) return false;
+  return !_titleLooksLong(t.title);
+}
+
+bool _titleLooksLong(String title) {
+  final l = title.toLowerCase();
   const blockers = [
     'mix',
     'compilation',
     'full album',
     'nonstop',
+    'non stop',
     'jukebox',
     'hour',
+    'hours',
     'megamix',
+    'mashup',
     'top 100',
     'top 50',
     'playlist',
     'all songs',
     'back to back',
+    'full movie',
+    'live stream',
+    'lofi radio',
+    '24/7',
   ];
   for (final b in blockers) {
-    if (title.contains(b)) return false;
+    if (l.contains(b)) return true;
   }
-  return true;
+  return false;
 }
 
 /// Representative image for a curated artist name (their round avatar

@@ -33,7 +33,13 @@ class MiniPlayer extends ConsumerWidget {
         onTap: () => _openPlayer(context),
         child: GestureDetector(
           onVerticalDragEnd: (details) {
-            if ((details.primaryVelocity ?? 0) < -250) _openPlayer(context);
+            final v = details.primaryVelocity ?? 0;
+            if (v < -250) {
+              _openPlayer(context);
+            } else if (v > 250) {
+              // Swipe down = dismiss the mini player (stop + clear).
+              handler.dismiss();
+            }
           },
           onHorizontalDragEnd: (details) {
             final v = details.primaryVelocity ?? 0;

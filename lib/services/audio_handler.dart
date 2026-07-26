@@ -113,11 +113,18 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     _eventSub = _player.playbackEventStream.listen(
       _broadcastState,
       onError: (Object e, StackTrace st) {
-        // Mid-stream error (URL expired, network dropped, DRM). Try to
-        // remove the bad item from the concat source and let just_audio
-        // advance to the next one naturally.
+        // Mid-stream error (URL expired, network dropped, DRM).
+        // Debounce: a single failing track can emit several errors in
+        // a row — only act (and only show one message) once per 4 s so
+        // we don't spam "connection issue" or thrash the queue.
         debugPrint('[Player] mid-stream error: $e');
-        errorEvents.add('Skipping — connection issue on this track');
+        final now = DateTime.now();
+        if (_lastErrorSkip != null &&
+            now.difference(_lastErrorSkip!) < const Duration(seconds: 4)) {
+          return;
+        }
+        _lastErrorSkip = now;
+        errorEvents.add('Skipping unavailable track');
         _skipBrokenAndAdvance();
       },
     );
@@ -315,12 +322,22 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
           pool = await _yt.search(seed.artist, limit: 15);
         } catch (_) {}
       }
-      // Filter: reasonable duration, not already in queue.
-      final picks = pool
-          .where((t) => !_queue.contains(t))
-          .where(_reasonableDuration)
-          .take(8)
-          .toList();
+      // Build a set of normalized titles already in the queue so we
+      // don't re-add the same song from a different channel (VEVO vs
+      // Topic vs lyric-video re-uploads) — that was the "next plays the
+      // same song again with a different channel name" bug.
+      final seenTitles = _queue.map((t) => _normTitle(t.title)).toSet();
+      final picks = <Track>[];
+      for (final t in pool) {
+        if (_queue.contains(t)) continue;
+        if (!_reasonableDuration(t)) continue;
+        if (_titleLooksLong(t.title)) continue; // drop hour-long mixes
+        final norm = _normTitle(t.title);
+        if (norm.isEmpty || seenTitles.contains(norm)) continue;
+        seenTitles.add(norm);
+        picks.add(t);
+        if (picks.length >= 8) break;
+      }
       if (picks.isEmpty) return;
       _queue.addAll(picks);
       queue.add(_queue.map((t) => t.toMediaItem()).toList());
@@ -336,8 +353,57 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   bool _reasonableDuration(Track t) {
     final s = t.duration.inSeconds;
-    if (s == 0) return true;
-    return s >= 45 && s <= 15 * 60;
+    if (s == 0) return true; // unknown — rely on the title filter
+    return s >= 45 && s <= 10 * 60;
+  }
+
+  /// True when a title screams "long-form upload" (mix / hour / album /
+  /// live radio) — used to keep those out of autoplay.
+  bool _titleLooksLong(String title) {
+    final l = title.toLowerCase();
+    const blockers = [
+      'mix',
+      'compilation',
+      'full album',
+      'nonstop',
+      'non stop',
+      'jukebox',
+      'hour',
+      'hours',
+      'megamix',
+      'mashup',
+      'top 100',
+      'top 50',
+      'playlist',
+      'all songs',
+      'back to back',
+      'full movie',
+      'live stream',
+      'lofi radio',
+      '24/7',
+    ];
+    for (final b in blockers) {
+      if (l.contains(b)) return true;
+    }
+    return false;
+  }
+
+  /// Normalise a track title for de-duplication: lowercase, strip
+  /// common YouTube decorations ((Official Video), [Lyrics], feat., a
+  /// trailing "| channel", etc.) and punctuation, so the same song from
+  /// different channels collapses to the same key.
+  String _normTitle(String title) {
+    var s = title.toLowerCase();
+    s = s.replaceAll(RegExp(r'\(.*?\)'), ' ');
+    s = s.replaceAll(RegExp(r'\[.*?\]'), ' ');
+    s = s.split('|').first;
+    s = s.replaceAll(
+        RegExp(
+            r'official|video|audio|lyrics?|lyric|hd|4k|full|song|feat\.?|ft\.?|remaster(ed)?'),
+        ' ');
+    s = s.replaceAll(RegExp(r'[^a-z0-9 ]'), ' ');
+    s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return s;
   }
 
   Future<void> _skipBrokenAndAdvance() async {
@@ -643,20 +709,60 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     ));
   }
 
+  /// Fully dismiss playback — stop, clear the queue, and clear the
+  /// now-playing item so the mini player disappears. Called when the
+  /// user swipes the mini player away.
+  Future<void> dismiss() async {
+    try {
+      await _player.stop();
+      if (_crossfadeLazy != null) await _crossfadeLazy!.stop();
+    } catch (_) {}
+    _queue.clear();
+    _currentIndex = 0;
+    try {
+      await _concat.clear();
+    } catch (_) {}
+    queue.add(const []);
+    mediaItem.add(null);
+    playbackState.add(playbackState.value.copyWith(
+      processingState: AudioProcessingState.idle,
+      playing: false,
+    ));
+  }
+
+  bool _isSkipping = false;
+  DateTime? _lastErrorSkip;
+
   @override
   Future<void> skipToNext() async {
-    // Ensure the next item is in the concat source (resolve if not).
-    await _ensureUpcomingResolved();
-    if (_currentIndex + 1 >= _queue.length) {
-      await _maybeAppendRelated();
+    if (_isSkipping) return; // ignore rapid double-taps
+    _isSkipping = true;
+    try {
+      // Fast path: the next item is already materialised in the concat,
+      // so jump instantly without waiting on any network resolution
+      // (that wait was what made the Next button feel "stuck").
+      if (_currentIndex + 1 < _concat.length) {
+        await _jumpNext();
+        return;
+      }
+      // Slow path: resolve the next item (and fetch related if we're at
+      // the tail), then jump.
       await _ensureUpcomingResolved();
+      if (_currentIndex + 1 >= _queue.length) {
+        await _maybeAppendRelated();
+        await _ensureUpcomingResolved();
+      }
+      if (_currentIndex + 1 < _concat.length) {
+        await _jumpNext();
+      }
+    } finally {
+      _isSkipping = false;
     }
-    if (_currentIndex + 1 >= _concat.length) return;
+  }
+
+  Future<void> _jumpNext() async {
     final wasPlaying = _player.playing;
     await _player.seekToNext();
-    // Defensive: seekToNext should preserve the playing state, but a
-    // rare buffering race could leave it paused. If we were playing,
-    // make sure we still are.
     if (wasPlaying && !_player.playing) {
       await _player.play();
     }
