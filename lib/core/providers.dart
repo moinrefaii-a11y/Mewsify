@@ -33,10 +33,53 @@ final searchResultsProvider = StateProvider<List<Track>>((ref) => []);
 /// Whether a search request is in flight.
 final searchLoadingProvider = StateProvider<bool>((ref) => false);
 
-/// Trending tracks shown on the home tab.
+/// Trending tracks shown on the home tab. Filtered to real songs
+/// (2–8 min) and de-mixed so we don't surface 40-minute "mix" /
+/// compilation uploads as "trending now".
 final trendingProvider = FutureProvider<List<Track>>((ref) async {
   final yt = ref.watch(youtubeSourceProvider);
-  return yt.trending(limit: 25);
+  final raw = await yt.trending(limit: 40);
+  final filtered = raw.where(_looksLikeASong).toList();
+  return filtered.isEmpty ? raw.take(25).toList() : filtered.take(25).toList();
+});
+
+/// Heuristic: keep normal-length songs, drop hour-long mixes and
+/// compilation/playlist uploads.
+bool _looksLikeASong(Track t) {
+  final s = t.duration.inSeconds;
+  if (s > 0 && (s < 60 || s > 8 * 60)) return false;
+  final title = t.title.toLowerCase();
+  const blockers = [
+    'mix',
+    'compilation',
+    'full album',
+    'nonstop',
+    'jukebox',
+    'hour',
+    'megamix',
+    'top 100',
+    'top 50',
+    'playlist',
+    'all songs',
+    'back to back',
+  ];
+  for (final b in blockers) {
+    if (title.contains(b)) return false;
+  }
+  return true;
+}
+
+/// Representative image for a curated artist name (their round avatar
+/// in the "Top artists" row). Uses the first search result's artwork.
+final artistImageProvider =
+    FutureProvider.family<String?, String>((ref, name) async {
+  final yt = ref.watch(youtubeSourceProvider);
+  try {
+    final results = await yt.search('$name songs', limit: 1);
+    return results.isNotEmpty ? results.first.thumbnailUrl : null;
+  } catch (_) {
+    return null;
+  }
 });
 
 /// Personalized "Made for you" feed — pulls related videos from the
@@ -62,6 +105,13 @@ final categoryFeedProvider =
 /// Live progress for the player UI.
 final progressProvider = StreamProvider<ProgressData>((ref) {
   return ref.watch(audioHandlerProvider).progressStream;
+});
+
+/// Whether audio is actually playing right now. Used to gate the
+/// animated "now playing" bars so they freeze when paused/stopped
+/// instead of animating forever.
+final isPlayingProvider = StreamProvider<bool>((ref) {
+  return ref.watch(audioHandlerProvider).playingStream;
 });
 
 // --- Theme settings ---------------------------------------------------

@@ -261,6 +261,13 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 mediaPlaybackRequiresUserGesture: false,
                 allowsInlineMediaPlayback: true,
                 useShouldOverrideUrlLoading: false,
+                // Fixes the "black video + audio only" bug: Android's
+                // default WebView surface (virtual display) can't
+                // composite the video layer. Hybrid composition +
+                // hardware acceleration render the video texture
+                // correctly.
+                useHybridComposition: true,
+                hardwareAcceleration: true,
               ),
               onWebViewCreated: (controller) {
                 _controller = controller;

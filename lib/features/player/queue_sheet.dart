@@ -68,7 +68,18 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                         artist: tracks[current].artist,
                         thumb: tracks[current].thumbnailUrl,
                         highlight: true,
-                        trailing: EqIndicator(size: 22, color: scheme.primary),
+                        trailing: Consumer(
+                          builder: (context, ref, _) {
+                            final playing =
+                                ref.watch(isPlayingProvider).valueOrNull ??
+                                    false;
+                            return EqIndicator(
+                              size: 22,
+                              color: scheme.primary,
+                              playing: playing,
+                            );
+                          },
+                        ),
                         onTap: () {},
                       ),
                     ),

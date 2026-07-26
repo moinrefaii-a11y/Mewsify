@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/providers.dart';
 import '../data/models/track.dart';
 import 'eq_indicator.dart';
 import 'track_artwork.dart';
@@ -107,9 +109,20 @@ class TrackTile extends StatelessWidget {
                             color: Colors.black.withValues(alpha: 0.45),
                             child: Center(
                               child: RepaintBoundary(
-                                child: EqIndicator(
-                                  size: 28,
-                                  color: Theme.of(context).colorScheme.primary,
+                                child: Consumer(
+                                  builder: (context, ref, _) {
+                                    final playing = ref
+                                            .watch(isPlayingProvider)
+                                            .valueOrNull ??
+                                        false;
+                                    return EqIndicator(
+                                      size: 28,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .primary,
+                                      playing: playing,
+                                    );
+                                  },
                                 ),
                               ),
                             ),

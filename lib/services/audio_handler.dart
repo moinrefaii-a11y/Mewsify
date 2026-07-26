@@ -129,10 +129,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     //   * fetch related tracks when the queue is near-empty
     _indexSub = _player.currentIndexStream.listen((index) {
       if (index == null) return;
-      _currentIndex = index;
-      if (_currentIndex >= 0 && _currentIndex < _queue.length) {
-        mediaItem.add(_queue[_currentIndex].toMediaItem());
-      }
+      _syncNowPlayingFromSource();
       _ensureUpcomingResolved();
       _maybeAppendRelated();
       _persistQueue();
@@ -149,24 +146,54 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
     _durationSub = _player.durationStream.listen((d) {
       // Rebroadcast MediaItem with the resolved duration so lockscreen
-      // + Bluetooth head units show real track info.
+      // + Bluetooth head units show real track info. Anchor to the
+      // ACTUAL current source's tag (by videoId) rather than a possibly
+      // stale _currentIndex, so we never re-show the wrong track name.
       if (d == null || d == Duration.zero) return;
-      if (_currentIndex < 0 || _currentIndex >= _queue.length) return;
-      final current = _queue[_currentIndex];
+      final tag = _player.sequenceState?.currentSource?.tag;
+      final String? vid =
+          tag is MediaItem ? (tag.extras?['videoId'] as String?) : null;
+      final qi = vid != null
+          ? _queue.indexWhere((t) => t.sourceVideoId == vid)
+          : _currentIndex;
+      if (qi < 0 || qi >= _queue.length) return;
+      final current = _queue[qi];
       if (current.duration != d) {
-        _queue[_currentIndex] = Track(
-          id: current.id,
-          title: current.title,
-          artist: current.artist,
-          album: current.album,
-          thumbnailUrl: current.thumbnailUrl,
-          duration: d,
-          sourceVideoId: current.sourceVideoId,
-          addedAt: current.addedAt,
-        );
+        _queue[qi] = current.copyWithDuration(d);
       }
-      mediaItem.add(current.toMediaItem().copyWith(duration: d));
+      mediaItem.add(_queue[qi].toMediaItem());
     });
+  }
+
+  /// Broadcast the "now playing" metadata from the audio source that
+  /// is ACTUALLY playing, not from `_queue[_currentIndex]`.
+  ///
+  /// Each AudioSource carries its own MediaItem `tag`, so reading the
+  /// tag of the current source guarantees the displayed title/artist
+  /// always matches the audio you hear — even if the logical-queue
+  /// index has drifted from the concat index after a broken-track
+  /// removal, reorder, or auto-advance race. This is the fix for the
+  /// "playing one song but the player shows a different name" bug.
+  void _syncNowPlayingFromSource() {
+    final seq = _player.sequenceState;
+    final tag = seq?.currentSource?.tag;
+    if (tag is MediaItem) {
+      mediaItem.add(tag);
+      // Re-align the logical index to whatever's really playing so the
+      // queue-relative helpers (next / previous / up-next) stay honest.
+      final vid = (tag.extras?['videoId'] as String?);
+      if (vid != null) {
+        final qi = _queue.indexWhere((t) => t.sourceVideoId == vid);
+        if (qi >= 0) _currentIndex = qi;
+      }
+      return;
+    }
+    // Fallback: no tag available — use the player's own index.
+    final idx = _player.currentIndex;
+    if (idx != null && idx >= 0 && idx < _queue.length) {
+      _currentIndex = idx;
+      mediaItem.add(_queue[idx].toMediaItem());
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -625,7 +652,14 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       await _ensureUpcomingResolved();
     }
     if (_currentIndex + 1 >= _concat.length) return;
+    final wasPlaying = _player.playing;
     await _player.seekToNext();
+    // Defensive: seekToNext should preserve the playing state, but a
+    // rare buffering race could leave it paused. If we were playing,
+    // make sure we still are.
+    if (wasPlaying && !_player.playing) {
+      await _player.play();
+    }
   }
 
   @override

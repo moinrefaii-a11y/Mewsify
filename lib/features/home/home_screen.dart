@@ -8,6 +8,7 @@ import '../../widgets/eq_indicator.dart';
 import '../../widgets/track_actions_sheet.dart';
 import '../../widgets/track_artwork.dart';
 import '../../widgets/track_tile.dart';
+import '../artist/artist_screen.dart';
 import 'genre_chips.dart';
 
 class HomeScreen extends ConsumerWidget {
@@ -24,11 +25,9 @@ class HomeScreen extends ConsumerWidget {
     _Feed('Telugu trending', 'telugu hit songs 2026'),
     _Feed('Tamil hits', 'tamil hit songs 2026'),
     _Feed('Punjabi vibes', 'punjabi hit songs 2026'),
-    _Feed('Top podcasts', 'best podcasts 2026'),
-    _Feed('Vlogs of the week', 'top vlogs 2026'),
     _Feed('Workout playlist', 'workout music 2026'),
     _Feed('Lo-fi & chill', 'lofi chill beats'),
-    _Feed('Comedy clips', 'best stand up comedy'),
+    _Feed('Party anthems', 'party dance hits 2026'),
   ];
 
   @override
@@ -50,14 +49,20 @@ class HomeScreen extends ConsumerWidget {
           slivers: [
             const SliverToBoxAdapter(child: _Greeting()),
 
-            // Quick-access grid (Spotify "Recently played" home grid)
+            // Recently played — a clean horizontal carousel. Reading a
+            // one-shot snapshot per build (not live-reordering on tap)
+            // so tapping a card doesn't reshuffle the row under your
+            // finger, which was the confusing "clicked X, Y highlights"
+            // behaviour.
             SliverToBoxAdapter(
               child: ValueListenableBuilder(
                 valueListenable: Hive.box<Track>('history').listenable(),
                 builder: (_, __, ___) {
-                  final history = ref.read(libraryProvider).history.take(8).toList();
+                  final history =
+                      ref.read(libraryProvider).history.take(12).toList();
                   if (history.isEmpty) return const SizedBox.shrink();
-                  return _QuickAccessGrid(
+                  return _Carousel(
+                    title: 'Recently played',
                     tracks: history,
                     currentTrackId: currentTrack?.id,
                     ref: ref,
@@ -69,6 +74,10 @@ class HomeScreen extends ConsumerWidget {
             // Browse / mood tiles
             const SliverToBoxAdapter(child: _SectionHeader('Browse all')),
             const SliverToBoxAdapter(child: GenreChips()),
+
+            // Top artists — round avatars, Spotify-style.
+            const SliverToBoxAdapter(child: _SectionHeader('Popular artists')),
+            const SliverToBoxAdapter(child: _TopArtists()),
 
             // Made for you
             SliverToBoxAdapter(
@@ -304,79 +313,91 @@ class _Greeting extends ConsumerWidget {
   }
 }
 
-class _QuickAccessGrid extends StatelessWidget {
-  final List<Track> tracks;
-  final String? currentTrackId;
-  final WidgetRef ref;
-  const _QuickAccessGrid({
-    required this.tracks,
-    required this.currentTrackId,
-    required this.ref,
-  });
+/// Spotify-style "Popular artists" row — round avatars for a curated
+/// mix of international + Indian artists. Tapping opens the artist
+/// page. Avatars are fetched lazily via `artistImageProvider`.
+class _TopArtists extends StatelessWidget {
+  const _TopArtists();
+
+  static const _artists = <String>[
+    // International
+    'The Weeknd', 'Taylor Swift', 'Ed Sheeran', 'Drake', 'Dua Lipa',
+    'Billie Eilish', 'Bruno Mars', 'Coldplay',
+    // Indian
+    'Arijit Singh', 'Shreya Ghoshal', 'A.R. Rahman', 'Diljit Dosanjh',
+    'Neha Kakkar', 'Sonu Nigam', 'Pritam', 'Anirudh Ravichander',
+  ];
 
   @override
   Widget build(BuildContext context) {
-    final items = tracks.take(8).toList();
+    return SizedBox(
+      height: 150,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        itemCount: _artists.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 14),
+        itemBuilder: (_, i) => _ArtistAvatar(name: _artists[i]),
+      ),
+    );
+  }
+}
+
+class _ArtistAvatar extends ConsumerWidget {
+  final String name;
+  const _ArtistAvatar({required this.name});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-      child: GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 2,
-          mainAxisSpacing: 8,
-          crossAxisSpacing: 8,
-          childAspectRatio: 2.6,
-        ),
-        itemCount: items.length,
-        itemBuilder: (context, i) {
-          final t = items[i];
-          final isCurrent = currentTrackId == t.id;
-          return Material(
-            color: Color.alphaBlend(
-              scheme.primary.withValues(alpha: isCurrent ? 0.18 : 0.0),
-              scheme.surfaceContainerHigh,
-            ),
-            borderRadius: BorderRadius.circular(8),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () {
-                ref.read(audioHandlerProvider).playWithAutoplay(t);
-                ref.read(libraryProvider).recordPlay(t);
-              },
-              onLongPress: () => TrackActionsSheet.show(context, t),
-              child: Row(
-                children: [
-                  TrackArtwork(
-                    url: t.thumbnailUrl,
-                    width: 56,
-                    height: 56,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(8),
-                      bottomLeft: Radius.circular(8),
-                    ),
-                  ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      child: Text(
-                        t.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: isCurrent ? scheme.primary : null,
-                        ),
-                      ),
-                    ),
+    final imageAsync = ref.watch(artistImageProvider(name));
+    final url = imageAsync.valueOrNull;
+    return GestureDetector(
+      onTap: () => Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => ArtistScreen(artistName: name, seedThumbnail: url),
+      )),
+      child: SizedBox(
+        width: 104,
+        child: Column(
+          children: [
+            Container(
+              width: 100,
+              height: 100,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: scheme.surfaceContainerHigh,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.3),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
                   ),
                 ],
               ),
+              clipBehavior: Clip.antiAlias,
+              child: url == null
+                  ? Icon(Icons.person,
+                      size: 44,
+                      color: scheme.onSurface.withValues(alpha: 0.4))
+                  : Image.network(
+                      url,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => Icon(Icons.person,
+                          size: 44,
+                          color: scheme.onSurface.withValues(alpha: 0.4)),
+                    ),
             ),
-          );
-        },
+            const SizedBox(height: 8),
+            Text(
+              name,
+              maxLines: 1,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -500,7 +521,19 @@ class _CarouselCard extends StatelessWidget {
                       child: Container(
                         color: Colors.black.withValues(alpha: 0.45),
                         child: Center(
-                          child: EqIndicator(size: 28, color: scheme.primary),
+                          child: Consumer(
+                            builder: (context, ref, _) {
+                              final playing = ref
+                                      .watch(isPlayingProvider)
+                                      .valueOrNull ??
+                                  false;
+                              return EqIndicator(
+                                size: 28,
+                                color: scheme.primary,
+                                playing: playing,
+                              );
+                            },
+                          ),
                         ),
                       ),
                     ),
