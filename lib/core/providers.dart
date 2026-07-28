@@ -188,6 +188,26 @@ class ThemeSeedNotifier extends StateNotifier<int> {
   }
 }
 
+/// PRO: whether the Now Playing screen uses the animated "flowing
+/// gradient" background (soft album-art color blobs drifting across each
+/// other) instead of the static blurred backdrop. Persisted in Hive;
+/// defaults on so the premium look is the first thing users see.
+final flowingGradientProvider =
+    StateNotifierProvider<FlowingGradientNotifier, bool>(
+  (ref) => FlowingGradientNotifier(),
+);
+
+class FlowingGradientNotifier extends StateNotifier<bool> {
+  FlowingGradientNotifier()
+      : super(Hive.box('settings')
+            .get('flowingGradient', defaultValue: true) as bool);
+
+  Future<void> set(bool enabled) async {
+    state = enabled;
+    await Hive.box('settings').put('flowingGradient', enabled);
+  }
+}
+
 /// Stream of player errors (network 403, source not found, etc.).
 final playerErrorProvider = StreamProvider<String?>((ref) {
   return ref.watch(audioHandlerProvider).errorEvents.stream;

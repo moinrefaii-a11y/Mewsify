@@ -36,6 +36,7 @@ class SettingsScreen extends ConsumerWidget {
           const _SectionLabel('Appearance'),
           _ThemeModeTile(),
           _AccentColorRow(),
+          _FlowingGradientTile(),
 
           // --- Playback section ---
           const _SectionLabel('Playback'),
@@ -263,6 +264,46 @@ class _AccentColorRow extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// PRO: toggle the animated flowing-gradient Now Playing background.
+class _FlowingGradientTile extends ConsumerWidget {
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final enabled = ref.watch(flowingGradientProvider);
+    final scheme = Theme.of(context).colorScheme;
+    return SwitchListTile(
+      secondary: const Icon(Icons.auto_awesome_outlined),
+      title: Row(
+        children: [
+          const Text('Flowing gradient'),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [scheme.primary, scheme.tertiary],
+              ),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: const Text(
+              'PRO',
+              style: TextStyle(
+                fontSize: 9,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.5,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ],
+      ),
+      subtitle: const Text(
+          'Living album-art color that drifts behind Now Playing'),
+      value: enabled,
+      onChanged: (v) => ref.read(flowingGradientProvider.notifier).set(v),
     );
   }
 }

@@ -125,7 +125,8 @@ class _GenreSheetState extends ConsumerState<_GenreSheet> {
   @override
   void initState() {
     super.initState();
-    _future = ref.read(youtubeSourceProvider).search(widget.genre.query).then(
+    _future =
+        ref.read(youtubeSourceProvider).search(widget.genre.query, limit: 50).then(
       (results) {
         // Drop hour-long mixes / compilations so the genre list shows
         // real songs, not 30-minute uploads.

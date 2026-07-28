@@ -82,4 +82,17 @@ class MelodyPalette {
     required this.secondary,
     required this.text,
   });
+
+  // Value equality so the palette can be used as a widget ValueKey
+  // without spuriously restarting animations on rebuild (two palettes
+  // with the same colors are the same key).
+  @override
+  bool operator ==(Object other) =>
+      other is MelodyPalette &&
+      other.primary == primary &&
+      other.secondary == secondary &&
+      other.text == text;
+
+  @override
+  int get hashCode => Object.hash(primary, secondary, text);
 }

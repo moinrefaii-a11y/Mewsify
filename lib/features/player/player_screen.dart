@@ -12,6 +12,7 @@ import '../../data/models/track.dart';
 import '../../services/audio_handler.dart';
 import '../../services/palette_service.dart';
 import '../../services/pip_service.dart';
+import '../../widgets/flowing_gradient.dart';
 import '../../widgets/marquee_text.dart';
 import '../../widgets/pressable.dart';
 import '../../widgets/track_artwork.dart';
@@ -182,15 +183,15 @@ class PlayerScreen extends ConsumerWidget {
 /// Spotify-style gradient backdrop. Caches the palette future so it
 /// doesn't re-extract on every rebuild (which was causing the player
 /// to freeze/stick when opening).
-class _BlurredBackdrop extends StatefulWidget {
+class _BlurredBackdrop extends ConsumerStatefulWidget {
   final String url;
   const _BlurredBackdrop({required this.url});
 
   @override
-  State<_BlurredBackdrop> createState() => _BlurredBackdropState();
+  ConsumerState<_BlurredBackdrop> createState() => _BlurredBackdropState();
 }
 
-class _BlurredBackdropState extends State<_BlurredBackdrop>
+class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
     with SingleTickerProviderStateMixin {
   late Future<MelodyPalette> _paletteFuture;
 
@@ -226,10 +227,25 @@ class _BlurredBackdropState extends State<_BlurredBackdrop>
   @override
   Widget build(BuildContext context) {
     final base = Theme.of(context).colorScheme.surface;
+    final flowing = ref.watch(flowingGradientProvider);
     return FutureBuilder<MelodyPalette>(
       future: _paletteFuture,
       builder: (context, snap) {
         final palette = snap.data;
+        // PRO: animated flowing gradient. Cross-fade in once the palette
+        // resolves so there's no hard pop from the fallback base color.
+        if (flowing) {
+          return AnimatedSwitcher(
+            duration: const Duration(milliseconds: 700),
+            child: palette == null
+                ? ColoredBox(key: const ValueKey('base'), color: base)
+                : FlowingGradient(
+                    key: ValueKey(palette),
+                    palette: palette,
+                    base: base,
+                  ),
+          );
+        }
         return Stack(
           fit: StackFit.expand,
           children: [

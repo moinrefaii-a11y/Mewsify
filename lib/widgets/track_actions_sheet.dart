@@ -19,6 +19,10 @@ class TrackActionsSheet extends ConsumerWidget {
   static Future<void> show(BuildContext context, Track track) {
     return showModalBottomSheet(
       context: context,
+      // Scroll-controlled so the sheet can grow past the default ~50%
+      // cap; combined with the scrollable action list below, every
+      // option is reachable even on short screens / landscape.
+      isScrollControlled: true,
       builder: (_) => TrackActionsSheet(track: track),
     );
   }
@@ -30,138 +34,160 @@ class TrackActionsSheet extends ConsumerWidget {
     final isFav = library.isFavorite(track.id);
 
     return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-            child: Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: CachedNetworkImage(
-                    imageUrl: track.thumbnailUrl,
-                    width: 56,
-                    height: 56,
-                    fit: BoxFit.cover,
-                    errorWidget: (_, __, ___) => Container(
+      child: ConstrainedBox(
+        // Never taller than 88% of the screen — beyond that the action
+        // list scrolls instead of running off the bottom edge.
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.88,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: CachedNetworkImage(
+                      imageUrl: track.thumbnailUrl,
                       width: 56,
                       height: 56,
-                      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                      child: const Icon(Icons.music_note),
+                      fit: BoxFit.cover,
+                      errorWidget: (_, __, ___) => Container(
+                        width: 56,
+                        height: 56,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
+                        child: const Icon(Icons.music_note),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        track.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        track.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
-                          fontSize: 13,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          track.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.w700, fontSize: 15),
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: 2),
+                        Text(
+                          track.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.65),
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const Divider(height: 1),
-          ListTile(
-            leading: const Icon(Icons.play_arrow_rounded),
-            title: const Text('Play now'),
-            onTap: () async {
-              Navigator.pop(context);
-              await handler.playWithAutoplay(track);
-              await library.recordPlay(track);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.playlist_play_rounded),
-            title: const Text('Play next'),
-            onTap: () async {
-              Navigator.pop(context);
-              await handler.playNext(track);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.queue_music_rounded),
-            title: const Text('Add to queue'),
-            onTap: () async {
-              Navigator.pop(context);
-              await handler.addQueueItem(track.toMediaItem());
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.playlist_add_rounded),
-            title: const Text('Add to playlist'),
-            onTap: () async {
-              Navigator.pop(context);
-              await _showPickPlaylist(context, ref, track);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.radio_rounded),
-            title: const Text('Start radio'),
-            subtitle: const Text('Endless queue of related tracks'),
-            onTap: () async {
-              Navigator.pop(context);
-              await handler.startRadio(track);
-            },
-          ),
-          ListTile(
-            leading: Icon(
-              isFav ? Icons.favorite : Icons.favorite_border,
-              color: isFav ? Theme.of(context).colorScheme.primary : null,
+            const Divider(height: 1),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                padding: EdgeInsets.zero,
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.play_arrow_rounded),
+                    title: const Text('Play now'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await handler.playWithAutoplay(track);
+                      await library.recordPlay(track);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.playlist_play_rounded),
+                    title: const Text('Play next'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await handler.playNext(track);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.queue_music_rounded),
+                    title: const Text('Add to queue'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await handler.addQueueItem(track.toMediaItem());
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.playlist_add_rounded),
+                    title: const Text('Add to playlist'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await _showPickPlaylist(context, ref, track);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.radio_rounded),
+                    title: const Text('Start radio'),
+                    subtitle: const Text('Endless queue of related tracks'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await handler.startRadio(track);
+                    },
+                  ),
+                  ListTile(
+                    leading: Icon(
+                      isFav ? Icons.favorite : Icons.favorite_border,
+                      color:
+                          isFav ? Theme.of(context).colorScheme.primary : null,
+                    ),
+                    title: Text(
+                        isFav ? 'Remove from favorites' : 'Add to favorites'),
+                    onTap: () async {
+                      HapticFeedback.mediumImpact();
+                      await library.toggleFavorite(track);
+                      if (context.mounted) Navigator.pop(context);
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.person_outline_rounded),
+                    title: Text('View ${track.artist}'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => ArtistScreen(
+                          artistName: track.artist,
+                          seedThumbnail: track.thumbnailUrl,
+                        ),
+                      ));
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.share_outlined),
+                    title: const Text('Share'),
+                    onTap: () async {
+                      Navigator.pop(context);
+                      await _shareTrack(track);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ),
             ),
-            title: Text(isFav ? 'Remove from favorites' : 'Add to favorites'),
-            onTap: () async {
-              HapticFeedback.mediumImpact();
-              await library.toggleFavorite(track);
-              if (context.mounted) Navigator.pop(context);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.person_outline_rounded),
-            title: Text('View ${track.artist}'),
-            onTap: () {
-              Navigator.pop(context);
-              Navigator.of(context).push(MaterialPageRoute(
-                builder: (_) => ArtistScreen(
-                  artistName: track.artist,
-                  seedThumbnail: track.thumbnailUrl,
-                ),
-              ));
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.share_outlined),
-            title: const Text('Share'),
-            onTap: () async {
-              Navigator.pop(context);
-              await _shareTrack(track);
-            },
-          ),
-          const SizedBox(height: 8),
-        ],
+          ],
+        ),
       ),
     );
   }
 }
-
 
 /// Build a Spotify-style share message and pass it to the OS share sheet.
 /// We include the YouTube URL as the canonical link — it works for
@@ -175,7 +201,6 @@ Future<void> _shareTrack(Track track) async {
     ShareParams(text: body, subject: '${track.title} — ${track.artist}'),
   );
 }
-
 
 /// Bottom sheet that lists existing playlists + a "New playlist" entry
 /// at the top. Tapping a playlist drops the track into it.
@@ -210,14 +235,16 @@ Future<void> _showPickPlaylist(
                     content: TextField(
                       controller: controller,
                       autofocus: true,
-                      decoration: const InputDecoration(hintText: 'Playlist name'),
+                      decoration:
+                          const InputDecoration(hintText: 'Playlist name'),
                     ),
                     actions: [
                       TextButton(
                           onPressed: () => Navigator.pop(context),
                           child: const Text('Cancel')),
                       FilledButton(
-                          onPressed: () => Navigator.pop(context, controller.text),
+                          onPressed: () =>
+                              Navigator.pop(context, controller.text),
                           child: const Text('Create')),
                     ],
                   ),

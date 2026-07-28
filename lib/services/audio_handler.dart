@@ -291,6 +291,10 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   Future<void> setQueue(List<Track> tracks, {int startIndex = 0}) {
     return _serializeInit((token) async {
+      // Reset any in-progress fade so the new queue doesn't start silently
+      // on a main player that was ramped toward 0 (with the overlay still
+      // holding the previous "next" track).
+      await _cancelActiveCrossfade();
       _queue
         ..clear()
         ..addAll(tracks);
@@ -555,6 +559,10 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   Future<void> playWithAutoplay(Track seed) {
     return _serializeInit((token) async {
+      // A fade may be mid-ramp (main player muted, overlay carrying the
+      // old "next" track). Reset both players first, or the new song
+      // plays silently on the muted main player.
+      await _cancelActiveCrossfade();
       _queue
         ..clear()
         ..add(seed);
@@ -619,6 +627,27 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// off. The main player still auto-advances on its own timeline
   /// (silently, because we ramp its volume to 0); the overlay player
   /// carries the audible transition.
+  /// Abort any in-progress crossfade and put both players back to a clean
+  /// baseline: watchdog off, `_crossfading` cleared, the overlay stopped,
+  /// and — critically — the MAIN player's volume restored to 1.0. Without
+  /// this, starting a brand-new track (setQueue / playWithAutoplay) while a
+  /// fade had ramped `_player` toward 0 would play the new song SILENTLY on
+  /// the muted main player, while the overlay kept the old "next" track —
+  /// which reads as "tapped a new song and nothing happens / wrong song".
+  Future<void> _cancelActiveCrossfade() async {
+    _crossfading = false;
+    _crossfadeWatchdog?.cancel();
+    try {
+      if (_crossfadeLazy != null) {
+        await _crossfadeLazy!.setVolume(0.0);
+        await _crossfadeLazy!.stop();
+      }
+    } catch (_) {}
+    try {
+      await _player.setVolume(1.0);
+    } catch (_) {}
+  }
+
   void _scheduleCrossfade() {
     _crossfadeWatchdog?.cancel();
     _crossfadeWatchdog =
@@ -739,9 +768,11 @@ class MelodyAudioHandler extends BaseAudioHandler
       await overlay.setVolume(0.0);
       await overlay.play();
     } catch (e) {
+      // A failed preload isn't user-actionable — the track will still
+      // play, just with a hard cut instead of a fade. Log it to the
+      // debug channel only; don't push a snackbar at every listener.
       _fadeDebug('bail: could not preload next track: $e');
       _crossfading = false;
-      errorEvents.add('Could not preload next track for crossfade: $e');
       _scheduleCrossfade();
       return;
     }
@@ -982,6 +1013,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   Future<void> skipToNext() async {
     if (_isSkipping) return;
     _isSkipping = true;
+    await _cancelActiveCrossfade();
     try {
       var currentConcatIndex = _player.currentIndex;
       if (currentConcatIndex != null &&
@@ -1015,6 +1047,7 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> skipToPrevious() async {
+    await _cancelActiveCrossfade();
     if (_player.position > const Duration(seconds: 3)) {
       await _player.seek(Duration.zero);
       return;
@@ -1035,6 +1068,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   @override
   Future<void> skipToQueueItem(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    await _cancelActiveCrossfade();
     mediaItem.add(_queue[index].toMediaItem());
 
     final concatIndex = _concatIndexForQueue(index);

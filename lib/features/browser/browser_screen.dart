@@ -339,6 +339,19 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                       final pos = (args.first as num).toDouble();
                       ref.read(browserVideoPositionProvider.notifier).state =
                           pos;
+                      // The in-browser video is actively playing. Whatever
+                      // was playing in our native music player must yield —
+                      // otherwise the two audio streams stack on top of each
+                      // other. This is also what lets the background-hoist
+                      // warm-up run (it refuses to warm while a different
+                      // track is playing), so backgrounding continues the
+                      // video from here instead of restarting it.
+                      if (pos > 0) {
+                        final handler = ref.read(audioHandlerProvider);
+                        if (handler.rawPlayer.playing) {
+                          handler.pause();
+                        }
+                      }
                     }
                     return null;
                   },

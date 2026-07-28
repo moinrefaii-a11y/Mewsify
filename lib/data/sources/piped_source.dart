@@ -178,14 +178,80 @@ class PipedSource {
           .timeout(const Duration(seconds: 12));
       debugPrint('[YT] HTTP ${res.statusCode} (${res.body.length} bytes)');
       if (res.statusCode != 200) return const [];
-      final data = json.decode(res.body) as Map<String, dynamic>;
+      var data = json.decode(res.body) as Map<String, dynamic>;
       final tracks = _parseYoutube(data, limit: limit);
-      debugPrint('[YT] parsed ${tracks.length} items');
+
+      // A single search response is only the FIRST page (~20 items).
+      // The rest sit behind a continuation token. Follow it, page by
+      // page, until we've collected `limit` tracks (or run out / hit a
+      // safety cap on page count).
+      var token = _extractContinuation(data);
+      var pages = 0;
+      final seen = tracks.map((t) => t.sourceVideoId).toSet();
+      while (tracks.length < limit && token != null && pages < 6) {
+        pages++;
+        final more = await _http
+            .post(Uri.parse(_ytSearchUrl),
+                headers: _ytHeaders,
+                body: json.encode({'context': _ytContext, 'continuation': token}))
+            .timeout(const Duration(seconds: 12));
+        if (more.statusCode != 200) break;
+        data = json.decode(more.body) as Map<String, dynamic>;
+        final page = _parseYoutube(data, limit: limit);
+        var added = 0;
+        for (final t in page) {
+          if (tracks.length >= limit) break;
+          if (seen.add(t.sourceVideoId)) {
+            tracks.add(t);
+            added++;
+          }
+        }
+        token = _extractContinuation(data);
+        if (added == 0) break; // no new items — stop paging
+      }
+
+      debugPrint('[YT] parsed ${tracks.length} items ($pages extra pages)');
       return tracks;
     } catch (e) {
       debugPrint('[YT] error: $e');
       return const [];
     }
+  }
+
+  /// Pull the next-page continuation token out of an InnerTube search
+  /// response. It lives in a `continuationItemRenderer` at
+  /// `...continuationEndpoint.continuationCommand.token`. We walk the
+  /// tree because YouTube nests it at slightly different depths for the
+  /// initial response vs. continuation responses.
+  String? _extractContinuation(Map<String, dynamic> data) {
+    String? token;
+    void walk(Object? node) {
+      if (token != null) return;
+      if (node is Map<String, dynamic>) {
+        final cont = node['continuationItemRenderer'];
+        if (cont is Map<String, dynamic>) {
+          final cmd = ((cont['continuationEndpoint'] as Map?)?[
+              'continuationCommand']) as Map?;
+          final t = cmd?['token']?.toString();
+          if (t != null && t.isNotEmpty) {
+            token = t;
+            return;
+          }
+        }
+        for (final v in node.values) {
+          walk(v);
+          if (token != null) return;
+        }
+      } else if (node is List) {
+        for (final v in node) {
+          walk(v);
+          if (token != null) return;
+        }
+      }
+    }
+
+    walk(data);
+    return token;
   }
 
   List<Track> _parseYoutube(Map<String, dynamic> data, {required int limit}) {
@@ -425,8 +491,39 @@ class PipedSource {
           .timeout(const Duration(seconds: 12));
       debugPrint('[YT-Music] HTTP ${res.statusCode}');
       if (res.statusCode != 200) return const [];
-      final data = json.decode(res.body) as Map<String, dynamic>;
-      return _parseYtMusic(data, limit: limit);
+      var data = json.decode(res.body) as Map<String, dynamic>;
+      final tracks = _parseYtMusic(data, limit: limit);
+
+      // Follow continuation pages so a genre/search shows a deep list,
+      // not just the first ~20 songs.
+      var token = _extractContinuation(data);
+      var pages = 0;
+      final seen = tracks.map((t) => t.sourceVideoId).toSet();
+      while (tracks.length < limit && token != null && pages < 6) {
+        pages++;
+        final more = await _http
+            .post(Uri.parse(_ytMusicSearchUrl),
+                headers: _ytMusicHeaders,
+                body: json.encode(
+                    {'context': _ytMusicContext, 'continuation': token}))
+            .timeout(const Duration(seconds: 12));
+        if (more.statusCode != 200) break;
+        data = json.decode(more.body) as Map<String, dynamic>;
+        final page = _parseYtMusic(data, limit: limit);
+        var added = 0;
+        for (final t in page) {
+          if (tracks.length >= limit) break;
+          if (seen.add(t.sourceVideoId)) {
+            tracks.add(t);
+            added++;
+          }
+        }
+        token = _extractContinuation(data);
+        if (added == 0) break;
+      }
+
+      debugPrint('[YT-Music] parsed ${tracks.length} items ($pages extra pages)');
+      return tracks;
     } catch (e) {
       debugPrint('[YT-Music] error: $e');
       return const [];
