@@ -99,9 +99,26 @@ class UpdateSheet extends StatelessWidget {
                     ),
                     onPressed: () async {
                       final target = info.apkUrl ?? info.pageUrl;
-                      final uri = Uri.parse(target);
-                      await launchUrl(uri,
-                          mode: LaunchMode.externalApplication);
+                      final uri = Uri.tryParse(target);
+                      var launched = false;
+                      if (uri != null) {
+                        try {
+                          launched = await launchUrl(uri,
+                              mode: LaunchMode.externalApplication);
+                        } catch (_) {
+                          launched = false;
+                        }
+                      }
+                      if (!context.mounted) return;
+                      if (launched) {
+                        Navigator.pop(context);
+                      } else {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Could not open the download link'),
+                          ),
+                        );
+                      }
                     },
                   ),
                 ),

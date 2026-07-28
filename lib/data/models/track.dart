@@ -35,14 +35,24 @@ class Track {
     required this.addedAt,
   });
 
-  Track copyWith({DateTime? addedAt}) => Track(
-        id: id,
-        title: title,
-        artist: artist,
-        album: album,
-        thumbnailUrl: thumbnailUrl,
-        duration: duration,
-        sourceVideoId: sourceVideoId,
+  Track copyWith({
+    String? id,
+    String? title,
+    String? artist,
+    String? album,
+    String? thumbnailUrl,
+    Duration? duration,
+    String? sourceVideoId,
+    DateTime? addedAt,
+  }) =>
+      Track(
+        id: id ?? this.id,
+        title: title ?? this.title,
+        artist: artist ?? this.artist,
+        album: album ?? this.album,
+        thumbnailUrl: thumbnailUrl ?? this.thumbnailUrl,
+        duration: duration ?? this.duration,
+        sourceVideoId: sourceVideoId ?? this.sourceVideoId,
         addedAt: addedAt ?? this.addedAt,
       );
 
@@ -66,10 +76,20 @@ class Track {
         title: title,
         artist: artist,
         album: album,
-        artUri: Uri.parse(thumbnailUrl),
+        // `artUri` is nullable; an empty or malformed thumbnail URL would
+        // otherwise throw inside audio_service / artwork loading, so parse
+        // defensively and fall back to no artwork.
+        artUri: _tryParseUri(thumbnailUrl),
         duration: duration,
         extras: {'videoId': sourceVideoId},
       );
+
+  static Uri? _tryParseUri(String raw) {
+    if (raw.isEmpty) return null;
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasScheme) return null;
+    return uri;
+  }
 
   @override
   bool operator ==(Object other) => other is Track && other.id == id;

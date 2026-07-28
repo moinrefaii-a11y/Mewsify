@@ -52,28 +52,45 @@ class DeepLinkService {
     await _audio.playWithAutoplay(track);
   }
 
-  /// Pulls a YouTube video id out of any of:
-  ///   - youtu.be/{id}
-  ///   - youtube.com/watch?v={id}
-  ///   - youtube.com/shorts/{id}
-  ///   - mewsify://track/{id}
+  static final _videoIdPattern = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
+  String? _validVideoId(String? candidate) {
+    return candidate != null && _videoIdPattern.hasMatch(candidate)
+        ? candidate
+        : null;
+  }
+
+  bool _isYouTubeHost(String host) {
+    final normalized = host.toLowerCase();
+    return normalized == 'youtube.com' || normalized.endsWith('.youtube.com');
+  }
+
   String? _extractVideoId(Uri uri) {
     if (uri.scheme == 'mewsify') {
-      // mewsify://track/{id} or mewsify://video/{id}
-      final segs = uri.pathSegments;
-      if (segs.isNotEmpty) return segs.last;
-      if (uri.host.isNotEmpty) return uri.host;
+      final segments = uri.pathSegments;
+      if ((uri.host == 'track' || uri.host == 'video') &&
+          segments.length == 1) {
+        return _validVideoId(segments.single);
+      }
+      if (uri.host.isEmpty &&
+          segments.length == 2 &&
+          (segments.first == 'track' || segments.first == 'video')) {
+        return _validVideoId(segments.last);
+      }
+      return null;
     }
-    if (uri.host.contains('youtube.com')) {
-      final v = uri.queryParameters['v'];
-      if (v != null && v.isNotEmpty) return v;
-      final shortsIdx = uri.pathSegments.indexOf('shorts');
-      if (shortsIdx != -1 && shortsIdx + 1 < uri.pathSegments.length) {
-        return uri.pathSegments[shortsIdx + 1];
+
+    if (uri.scheme != 'https') return null;
+    if (_isYouTubeHost(uri.host)) {
+      final watchId = _validVideoId(uri.queryParameters['v']);
+      if (watchId != null) return watchId;
+      final shortsIndex = uri.pathSegments.indexOf('shorts');
+      if (shortsIndex >= 0 && shortsIndex + 1 < uri.pathSegments.length) {
+        return _validVideoId(uri.pathSegments[shortsIndex + 1]);
       }
     }
-    if (uri.host == 'youtu.be' && uri.pathSegments.isNotEmpty) {
-      return uri.pathSegments.first;
+    if (uri.host.toLowerCase() == 'youtu.be' && uri.pathSegments.isNotEmpty) {
+      return _validVideoId(uri.pathSegments.first);
     }
     return null;
   }

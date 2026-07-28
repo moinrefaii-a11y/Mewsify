@@ -20,9 +20,9 @@ class _OverlayApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    return const MaterialApp(
       debugShowCheckedModeBanner: false,
-      home: const Material(
+      home: Material(
         color: Colors.transparent,
         child: _OverlayBody(),
       ),
@@ -67,7 +67,8 @@ class _OverlayBodyState extends State<_OverlayBody> {
           color: const Color(0xCC18181B),
           borderRadius: BorderRadius.circular(28),
           boxShadow: const [
-            BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, 4)),
+            BoxShadow(
+                color: Colors.black54, blurRadius: 16, offset: Offset(0, 4)),
           ],
         ),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -100,7 +101,8 @@ class _OverlayBodyState extends State<_OverlayBody> {
                       _artist,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 10),
+                      style:
+                          const TextStyle(color: Colors.white70, fontSize: 10),
                     ),
                 ],
               ),
@@ -122,7 +124,8 @@ class _OverlayBodyState extends State<_OverlayBody> {
               padding: EdgeInsets.zero,
               constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
               icon: const Icon(Icons.close, color: Colors.white70, size: 18),
-              onPressed: () => FlutterOverlayWindow.shareData({'action': 'close'}),
+              onPressed: () =>
+                  FlutterOverlayWindow.shareData({'action': 'close'}),
             ),
           ],
         ),

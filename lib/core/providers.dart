@@ -242,6 +242,18 @@ final browserVideoPositionProvider = StateProvider<double>((_) => 0.0);
 /// number to signal "no pending resume".
 final browserResumeSecondsProvider = StateProvider<double>((_) => -1);
 
+/// Reactive view of the full playback queue. Backed by the audio
+/// handler's `queue` subject, which is re-broadcast on every mutation
+/// (set, reorder, remove, shuffle, autoplay-append) — so widgets like
+/// the "Up next" peek update the instant the queue changes instead of
+/// waiting for an unrelated rebuild.
+final queueProvider = StreamProvider<List<Track>>((ref) {
+  final handler = ref.watch(audioHandlerProvider);
+  return handler.queue.map(
+    (items) => items.map(handler.trackFromMediaItem).toList(),
+  );
+});
+
 /// The currently playing track (or null when nothing is playing).
 final currentTrackProvider = StreamProvider<Track?>((ref) {
   final handler = ref.watch(audioHandlerProvider);

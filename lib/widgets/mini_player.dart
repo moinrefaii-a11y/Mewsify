@@ -1,8 +1,8 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/providers.dart';
@@ -27,8 +27,24 @@ class MiniPlayer extends ConsumerWidget {
 
     final handler = ref.read(audioHandlerProvider);
 
+    // Color-adaptive surface: tint the strip toward the current track's
+    // album-art palette, like Spotify's mini player. We reuse the same
+    // cached palette the full player uses (playerAccentProvider) so there's
+    // no extra extraction, and blend it heavily toward the neutral surface
+    // so the title/artist text stays readable. Material animates the color
+    // change for us, so it cross-fades smoothly on every track change.
+    final base = Theme.of(context).colorScheme.surfaceContainerHigh;
+    Color surface = base;
+    if (track.thumbnailUrl.isNotEmpty) {
+      final pal = ref.watch(playerAccentProvider(track.thumbnailUrl)).valueOrNull;
+      if (pal != null) {
+        surface = Color.lerp(base, pal.secondary, 0.35) ?? base;
+      }
+    }
+
     return RepaintBoundary(child: Material(
-      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      color: surface,
+      animationDuration: const Duration(milliseconds: 500),
       child: InkWell(
         onTap: () => _openPlayer(context),
         child: GestureDetector(
@@ -103,7 +119,10 @@ class MiniPlayer extends ConsumerWidget {
                     const _MiniPlayPauseButton(),
                     IconButton(
                       icon: const Icon(Icons.skip_next),
-                      onPressed: handler.skipToNext,
+                      onPressed: () {
+                        HapticFeedback.lightImpact();
+                        handler.skipToNext();
+                      },
                     ),
                   ],
                 ),
@@ -161,34 +180,32 @@ class _DraggablePlayer extends StatefulWidget {
 class _DraggablePlayerState extends State<_DraggablePlayer>
     with SingleTickerProviderStateMixin {
   double _dragOffset = 0.0;
-  bool _draggingHeader = false;
 
+  // Dismiss when the user has either dragged far enough OR let go with a
+  // firm downward flick — Spotify closes on a fast flick even if it's
+  // short. Flick velocity is captured on drag end.
   static const _dismissThreshold = 90.0;
+  static const _flingVelocity = 700.0;
 
   @override
   Widget build(BuildContext context) {
-    // Translate the whole player during the drag so it visually
-    // follows the user's finger; when they let go we either dismiss
-    // (if past threshold) or spring back.
+    // Translate the whole player during the drag so it visually follows
+    // the user's finger; when they let go we either dismiss (if past the
+    // distance threshold or flung) or spring back.
+    //
+    // The gesture is accepted anywhere on the player, not just the top
+    // strip: the player body has no vertical scroll of its own (only the
+    // horizontal Up-Next / queue lists), so a vertical drag can only mean
+    // "dismiss". `_dragOffset` is clamped at 0, so upward drags do nothing.
     return GestureDetector(
-      // Only listen for vertical drags that started at the very top
-      // (first 120 px) — otherwise scrolling within the player would
-      // accidentally trigger dismiss.
-      onVerticalDragStart: (details) {
-        if (details.localPosition.dy < 120) {
-          _draggingHeader = true;
-        }
-      },
       onVerticalDragUpdate: (details) {
-        if (!_draggingHeader) return;
         setState(() {
           _dragOffset = math.max(0, _dragOffset + details.delta.dy);
         });
       },
-      onVerticalDragEnd: (_) {
-        if (!_draggingHeader) return;
-        _draggingHeader = false;
-        if (_dragOffset > _dismissThreshold) {
+      onVerticalDragEnd: (details) {
+        final v = details.primaryVelocity ?? 0;
+        if (_dragOffset > _dismissThreshold || v > _flingVelocity) {
           Navigator.of(context).pop();
         } else {
           setState(() => _dragOffset = 0);
@@ -237,25 +254,9 @@ class _MiniPlayPauseButtonState extends ConsumerState<_MiniPlayPauseButton>
     vsync: this,
     duration: const Duration(milliseconds: 200),
   );
-  Timer? _stallProbe;
-  bool _stalled = false;
-
-  @override
-  void initState() {
-    super.initState();
-    // Poll handler.isStalled every 500 ms so the icon reflects a
-    // stalled stream (silent but "playing") without the audio handler
-    // having to broadcast yet another stream.
-    _stallProbe = Timer.periodic(const Duration(milliseconds: 500), (_) {
-      if (!mounted) return;
-      final v = ref.read(audioHandlerProvider).isStalled;
-      if (v != _stalled) setState(() => _stalled = v);
-    });
-  }
 
   @override
   void dispose() {
-    _stallProbe?.cancel();
     _animCtrl.dispose();
     super.dispose();
   }
@@ -265,23 +266,15 @@ class _MiniPlayPauseButtonState extends ConsumerState<_MiniPlayPauseButton>
     final playing = ref.watch(progressProvider).valueOrNull?.playing ?? false;
     final handler = ref.read(audioHandlerProvider);
 
-    if (playing) {
+    // Sync the morph controller to the latest state without over-driving
+    // it every rebuild (a bare forward()/reverse() on each progress tick
+    // restarted the animation and fought itself).
+    if (playing && _animCtrl.status != AnimationStatus.forward &&
+        _animCtrl.value != 1.0) {
       _animCtrl.forward();
-    } else {
+    } else if (!playing && _animCtrl.status != AnimationStatus.reverse &&
+        _animCtrl.value != 0.0) {
       _animCtrl.reverse();
-    }
-
-    // If the stream is stalled, show a spinner instead of the
-    // play/pause icon so the UI doesn't lie about audible playback.
-    if (_stalled) {
-      return const IconButton(
-        icon: SizedBox(
-          width: 20,
-          height: 20,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        ),
-        onPressed: null,
-      );
     }
 
     return IconButton(
@@ -289,7 +282,10 @@ class _MiniPlayPauseButtonState extends ConsumerState<_MiniPlayPauseButton>
         icon: AnimatedIcons.play_pause,
         progress: _animCtrl,
       ),
-      onPressed: playing ? handler.pause : handler.play,
+      onPressed: () {
+        HapticFeedback.mediumImpact();
+        playing ? handler.pause() : handler.play();
+      },
     );
   }
 }

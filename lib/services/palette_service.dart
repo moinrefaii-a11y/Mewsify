@@ -11,21 +11,37 @@ class PaletteService {
 
   final Map<String, MelodyPalette> _cache = {};
 
+  /// In-flight extractions keyed by URL. Palette quantization runs on the
+  /// root isolate (dart:ui image decoding is bound there), so it's the most
+  /// expensive main-thread work in this service. Deduping means rapid track
+  /// changes / rebuilds for the same art trigger the quantization once
+  /// instead of stacking several passes back-to-back and janking the UI.
+  final Map<String, Future<MelodyPalette>> _inFlight = {};
+
   static const _fallback = MelodyPalette(
     primary: Color(0xFF1A1A1D),
     secondary: Color(0xFF0F0F10),
     text: Colors.white,
   );
 
-  Future<MelodyPalette> getPalette(String url) async {
-    if (_cache.containsKey(url)) return _cache[url]!;
+  Future<MelodyPalette> getPalette(String url) {
+    final cached = _cache[url];
+    if (cached != null) return Future.value(cached);
+    final inFlight = _inFlight[url];
+    if (inFlight != null) return inFlight;
 
+    final future = _extract(url);
+    _inFlight[url] = future;
+    return future.whenComplete(() => _inFlight.remove(url));
+  }
+
+  Future<MelodyPalette> _extract(String url) async {
     try {
       final provider = CachedNetworkImageProvider(url);
       final palette = await PaletteGenerator.fromImageProvider(
         provider,
-        size: const Size(120, 120),
-        maximumColorCount: 16,
+        size: const Size(80, 80),
+        maximumColorCount: 12,
       );
 
       final dominant = palette.dominantColor?.color;

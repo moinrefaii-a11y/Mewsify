@@ -9,6 +9,36 @@ import 'package:rxdart/rxdart.dart';
 
 import '../data/models/track.dart';
 import '../data/sources/youtube_source.dart';
+import 'init_serializer.dart';
+
+/// Reorders [queue] for shuffle: the current track and everything already
+/// played (indices `0..currentIndex`) stay put; only the *upcoming* tracks
+/// (after `currentIndex`) are shuffled. This keeps "up next" and crossfade
+/// preloading reading the real next track instead of just_audio's opaque
+/// internal shuffle order.
+///
+/// Pure function — no side effects — so it can be unit-tested without a
+/// platform AudioPlayer.
+List<Track> shuffleUpcoming(List<Track> queue, int currentIndex) {
+  final splitAt = (currentIndex + 1).clamp(0, queue.length);
+  final head = queue.sublist(0, splitAt);
+  final tail = queue.sublist(splitAt)..shuffle();
+  return [...head, ...tail];
+}
+
+/// Restores the pre-shuffle order when shuffle is turned off. Tracks from
+/// [saved] that still exist in [current] come back in their original order;
+/// anything added while shuffled (e.g. autoplay) is appended in current
+/// order so nothing is lost.
+///
+/// Pure function — unit-testable.
+List<Track> restoreOrder(List<Track> saved, List<Track> current) {
+  final liveIds = current.map((t) => t.id).toSet();
+  final restored = saved.where((t) => liveIds.contains(t.id)).toList();
+  final savedIds = saved.map((t) => t.id).toSet();
+  restored.addAll(current.where((t) => !savedIds.contains(t.id)));
+  return restored;
+}
 
 /// Playback pipeline for MewSify.
 ///
@@ -31,10 +61,14 @@ import '../data/sources/youtube_source.dart';
 ///     jarring-loud next track doesn't slam over a mellow current one
 ///   - Silent-intro detection (implicit — the concat source already
 ///     handles gapless if the audio itself starts quietly)
-class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
+class MelodyAudioHandler extends BaseAudioHandler
+    with QueueHandler, SeekHandler {
   MelodyAudioHandler() {
-    _init();
+    ready = _init();
   }
+
+  /// Completes when the player and persisted queue are initialized.
+  late final Future<void> ready;
 
   /// Main player. Plays a `ConcatenatingAudioSource` that grows as we
   /// resolve upcoming tracks. just_audio auto-advances between items
@@ -63,11 +97,12 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   /// YouTube expire ≤ 6 h, so pre-resolving the whole queue is wasteful).
   final List<Track> _queue = [];
 
-  /// Index within `_queue` (and `_concat`) that's currently playing.
-  int _currentIndex = 0;
+  /// First logical queue index represented by `_concat[0]`.
+  /// `_concat` is a lazily materialized contiguous window into `_queue`.
+  int _concatStartIndex = 0;
 
-  /// Shuffle bookkeeping (only meaningful when `shuffleMode.value`).
-  List<int>? _shuffleOrder;
+  /// Index within the full logical queue that's currently playing.
+  int _currentIndex = 0;
 
   final YouTubeSource _yt = YouTubeSource();
 
@@ -88,6 +123,35 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   Timer? _crossfadeWatchdog;
   bool _crossfading = false;
   bool _resolvingNext = false;
+
+  /// Monotonic token for playback-initiation requests. Every call to
+  /// [setQueue] / [playWithAutoplay] / [prepareForBackgroundHoist] bumps
+  /// it. Because those methods `await` a slow URL resolution mid-way
+  /// through mutating `_queue`/`_concat`, two overlapping calls (rapid
+  /// taps in a list, or a browser hoist racing a tap) would otherwise
+  /// interleave and desync the concat window from the logical queue —
+  /// the "poster shows one song but another plays / nothing plays"
+  /// bug. Each request captures the token before resolving and bails
+  /// out if a newer request has superseded it: latest tap wins, and no
+  /// stale call is ever allowed to commit to the players.
+  ///
+  /// Serialization chain for playback-initiation. Each initiator runs
+  /// AFTER the previous one finishes, so two overlapping calls can never
+  /// interleave their `_concat.clear()`/rebuild steps (which share the
+  /// single [_concat] instance and would otherwise corrupt the window).
+  /// Combined with the request token, this gives strict "latest-tap-wins"
+  /// with no torn state.
+  final InitSerializer _serializer = InitSerializer();
+
+  /// True while [token] is still the newest playback-initiation request.
+  bool _isCurrentRequest(int token) => _serializer.isCurrent(token);
+
+  /// Queue [body] behind any in-flight initiator and run it exclusively.
+  /// [body] receives the request token captured at enqueue time; it should
+  /// return early when [_isCurrentRequest] is false (a newer request was
+  /// enqueued after it) so only the most recent tap commits.
+  Future<void> _serializeInit(Future<void> Function(int token) body) =>
+      _serializer.run(body);
 
   Future<void> _init() async {
     _bindPlayerListeners();
@@ -195,76 +259,113 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       }
       return;
     }
-    // Fallback: no tag available — use the player's own index.
-    final idx = _player.currentIndex;
-    if (idx != null && idx >= 0 && idx < _queue.length) {
-      _currentIndex = idx;
-      mediaItem.add(_queue[idx].toMediaItem());
+    // Fallback: no tag available — translate the player's window index.
+    final concatIndex = _player.currentIndex;
+    if (concatIndex != null) {
+      final queueIndex = _concatStartIndex + concatIndex;
+      if (queueIndex >= 0 && queueIndex < _queue.length) {
+        _currentIndex = queueIndex;
+        mediaItem.add(_queue[queueIndex].toMediaItem());
+      }
     }
+  }
+
+  int? _concatIndexForQueue(int queueIndex) {
+    final index = queueIndex - _concatStartIndex;
+    return index >= 0 && index < _concat.length ? index : null;
+  }
+
+  int? _queueIndexForConcat(int? concatIndex) {
+    if (concatIndex == null ||
+        concatIndex < 0 ||
+        concatIndex >= _concat.length) {
+      return null;
+    }
+    final index = _concatStartIndex + concatIndex;
+    return index < _queue.length ? index : null;
   }
 
   // ---------------------------------------------------------------------
   //  Queue setup
   // ---------------------------------------------------------------------
 
-  Future<void> setQueue(List<Track> tracks, {int startIndex = 0}) async {
-    _queue
-      ..clear()
-      ..addAll(tracks);
-    _shuffleOrder = null;
-    if (shuffleMode.value) _rebuildShuffleOrder(startIndex);
-    queue.add(_queue.map((t) => t.toMediaItem()).toList());
+  Future<void> setQueue(List<Track> tracks, {int startIndex = 0}) {
+    return _serializeInit((token) async {
+      _queue
+        ..clear()
+        ..addAll(tracks);
+      queue.add(_queue.map((t) => t.toMediaItem()).toList());
 
-    _currentIndex = startIndex.clamp(0, _queue.length - 1);
-    // Show the chosen track in the UI IMMEDIATELY, before the ~1-2 s
-    // URL resolution, so the player/mini reflect what was tapped
-    // instead of the previously-playing song ("shows wrong song then
-    // plays the right one" fix).
-    if (_currentIndex < _queue.length) {
+      if (_queue.isEmpty) {
+        _currentIndex = 0;
+        _concatStartIndex = 0;
+        await _player.stop();
+        await _concat.clear();
+        mediaItem.add(null);
+        await _persistQueue();
+        return;
+      }
+
+      _currentIndex = startIndex.clamp(0, _queue.length - 1);
+      // Show the chosen track in the UI IMMEDIATELY, before the ~1-2 s
+      // URL resolution, so the player/mini reflect what was tapped.
       mediaItem.add(_queue[_currentIndex].toMediaItem());
-    }
-    await _rebuildConcat(startAt: _currentIndex, initialResolveCount: 3);
-    await _player.play();
-    _persistQueue();
+      // A newer tap arrived while we were setting up — abandon this one
+      // before touching the shared concat source.
+      if (!_isCurrentRequest(token)) return;
+      await _rebuildConcat(startAt: _currentIndex, initialResolveCount: 3);
+      if (!_isCurrentRequest(token)) return;
+      if (_concat.length > 0) await _player.play();
+      unawaited(_persistQueue());
+    });
   }
 
-  /// Rebuild `_concat` from scratch starting at `_queue[startAt]`.
-  /// Resolves the first `initialResolveCount` upcoming items in
-  /// parallel so playback can start ASAP while background resolves
-  /// warm up the following items.
+  /// Rebuild `_concat` as a contiguous window beginning at
+  /// `_queue[startAt]`. The explicit window offset keeps logical queue
+  /// indices separate from just_audio source indices.
   Future<void> _rebuildConcat({
     required int startAt,
     int initialResolveCount = 3,
   }) async {
     await _concat.clear();
-    if (_queue.isEmpty) return;
-    // Resolve the head of the queue in parallel so playback can start
-    // even if some URLs 403 — we'll skip broken items automatically.
-    final headEnd = min(startAt + initialResolveCount, _queue.length);
-    final futures = <Future<AudioSource?>>[];
-    for (var i = startAt; i < headEnd; i++) {
-      futures.add(_makeSource(_queue[i]));
+    if (_queue.isEmpty) {
+      _concatStartIndex = 0;
+      return;
     }
-    final sources = await Future.wait(futures);
+
+    final safeStart = startAt.clamp(0, _queue.length - 1);
+    _concatStartIndex = safeStart;
+    final headEnd = min(safeStart + initialResolveCount, _queue.length);
+    final tracks = _queue.sublist(safeStart, headEnd);
+    final sources = await Future.wait(tracks.map(_makeSource));
+
+    final failedQueueIndices = <int>[];
     for (var i = 0; i < sources.length; i++) {
-      final src = sources[i];
-      if (src != null) {
-        await _concat.add(src);
+      final source = sources[i];
+      if (source != null) {
+        await _concat.add(source);
       } else {
-        // Broken track — remove from logical queue too so the concat
-        // and _queue indices stay aligned.
-        final drop = startAt + i;
-        if (drop < _queue.length) {
-          _queue.removeAt(drop);
-          queue.add(_queue.map((t) => t.toMediaItem()).toList());
-        }
+        failedQueueIndices.add(safeStart + i);
       }
     }
+
+    // Descending removal avoids index shifts deleting unrelated tracks.
+    for (final index in failedQueueIndices.reversed) {
+      _queue.removeAt(index);
+    }
+    if (failedQueueIndices.isNotEmpty) {
+      queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    }
+
     if (_concat.length == 0) {
+      _currentIndex =
+          _queue.isEmpty ? 0 : _concatStartIndex.clamp(0, _queue.length - 1);
+      if (_queue.isEmpty) mediaItem.add(null);
       errorEvents.add('Could not load any tracks');
       return;
     }
-    // Point the player at position 0 of the freshly built concat.
+
+    _currentIndex = _concatStartIndex;
     await _player.seek(Duration.zero, index: 0);
   }
 
@@ -288,20 +389,21 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   /// resolved sources for the next couple of tracks so just_audio's
   /// native auto-advance can jump straight to them.
   Future<void> _ensureUpcomingResolved() async {
-    if (_resolvingNext) return;
+    if (_resolvingNext || _queue.isEmpty) return;
     _resolvingNext = true;
     try {
-      // Target: at least 2 items after the current in the concat.
-      while (_concat.length < _currentIndex + 3 &&
-          _concat.length < _queue.length) {
-        final idx = _concat.length;
-        final src = await _makeSource(_queue[idx]);
+      final currentConcatIndex =
+          _player.currentIndex ?? (_currentIndex - _concatStartIndex);
+      // Keep two materialized sources after the active source.
+      while (_concat.length < currentConcatIndex + 3) {
+        final queueIndex = _concatStartIndex + _concat.length;
+        if (queueIndex >= _queue.length) break;
+        final src = await _makeSource(_queue[queueIndex]);
         if (src != null) {
           await _concat.add(src);
         } else {
-          // Drop broken track from logical queue too. Since it's ahead
-          // of the current index, this doesn't shift what's playing.
-          _queue.removeAt(idx);
+          // Removing at the window tail preserves its contiguous mapping.
+          _queue.removeAt(queueIndex);
           queue.add(_queue.map((t) => t.toMediaItem()).toList());
         }
       }
@@ -414,51 +516,62 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   }
 
   Future<void> _skipBrokenAndAdvance() async {
-    // Remove the current source; the concat will auto-shift and
-    // just_audio will start playing the next item.
+    final concatIndex = _player.currentIndex;
+    final queueIndex = _queueIndexForConcat(concatIndex);
+    if (concatIndex == null || queueIndex == null) return;
+
     try {
-      if (_currentIndex < _concat.length) {
-        await _concat.removeAt(_currentIndex);
-        if (_currentIndex < _queue.length) {
-          _queue.removeAt(_currentIndex);
-          queue.add(_queue.map((t) => t.toMediaItem()).toList());
-        }
+      await _concat.removeAt(concatIndex);
+      _queue.removeAt(queueIndex);
+      if (_queue.isEmpty) {
+        _currentIndex = 0;
+        mediaItem.add(null);
+      } else {
+        _currentIndex = queueIndex.clamp(0, _queue.length - 1);
       }
+      queue.add(_queue.map((t) => t.toMediaItem()).toList());
     } catch (_) {}
-    // Kick play if we have anything left.
+
     if (_concat.length > 0) {
       await _player.play();
     }
   }
 
   Future<void> _handleFinalCompletion() async {
-    // End of the entire concat source. Try one more related fetch
-    // and, if that yields items, resume playback from there.
     if (repeatMode.value == PlaybackRepeat.all && _queue.isNotEmpty) {
       await _rebuildConcat(startAt: 0);
-      await _player.play();
+      if (_concat.length > 0) await _player.play();
       return;
     }
+
     await _maybeAppendRelated();
-    if (_concat.length > _currentIndex + 1) {
-      await _player.seek(Duration.zero, index: _currentIndex + 1);
+    await _ensureUpcomingResolved();
+    final currentConcatIndex = _player.currentIndex;
+    if (currentConcatIndex != null && currentConcatIndex + 1 < _concat.length) {
+      await _player.seek(Duration.zero, index: currentConcatIndex + 1);
       await _player.play();
     }
   }
 
-  Future<void> playWithAutoplay(Track seed) async {
-    _queue
-      ..clear()
-      ..add(seed);
-    _currentIndex = 0;
-    queue.add(_queue.map((t) => t.toMediaItem()).toList());
-    // Reflect the tapped song in the UI instantly (before the URL
-    // resolve), so the player shows the right track immediately rather
-    // than the previously-playing one for a couple of seconds.
-    mediaItem.add(seed.toMediaItem());
-    await _rebuildConcat(startAt: 0, initialResolveCount: 1);
-    await _player.play();
-    unawaited(_maybeAppendRelated());
+  Future<void> playWithAutoplay(Track seed) {
+    return _serializeInit((token) async {
+      _queue
+        ..clear()
+        ..add(seed);
+      _currentIndex = 0;
+      queue.add(_queue.map((t) => t.toMediaItem()).toList());
+      // Reflect the tapped song in the UI instantly (before the URL
+      // resolve), so the player shows the right track immediately rather
+      // than the previously-playing one for a couple of seconds.
+      mediaItem.add(seed.toMediaItem());
+      // Abort if the user has already tapped another track — its own
+      // serialized run will own the queue; don't clobber it.
+      if (!_isCurrentRequest(token)) return;
+      await _rebuildConcat(startAt: 0, initialResolveCount: 1);
+      if (!_isCurrentRequest(token)) return;
+      if (_concat.length > 0) await _player.play();
+      unawaited(_maybeAppendRelated());
+    });
   }
 
   // ---------------------------------------------------------------------
@@ -478,6 +591,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       ..clear()
       ..addAll(box.values);
     _currentIndex = savedIndex.clamp(0, _queue.length - 1);
+    _concatStartIndex = _currentIndex;
     // Keep the queue in memory so the user CAN resume, but do NOT
     // broadcast the now-playing MediaItem. Broadcasting it made the
     // mini player appear on every app launch even though nothing was
@@ -517,12 +631,23 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       final rmMs = (dur - pos).inMilliseconds;
       final seconds = _crossfadeSeconds();
       if (seconds <= 0) return;
+      final nextIdx = _currentIndex + 1;
+      if (nextIdx >= _queue.length) return;
+
+      // Pre-warm the incoming track's stream URL a few seconds BEFORE the
+      // fade window opens, so the resolve inside _startCrossfade is a
+      // cache hit rather than a 1–3 s network stall that eats the whole
+      // fade (the most likely reason a fade "doesn't happen"). Fire once,
+      // in the run-up to the window.
+      final windowMs = seconds * 1000 + 300;
+      if (rmMs > windowMs && rmMs <= windowMs + 4000) {
+        _yt.prewarmAudioUrl(_queue[nextIdx].sourceVideoId);
+      }
+
       // Only run the fade if there's a next item queued and we're
       // within the fade window (with a 300 ms lead so the fade starts
       // just before the natural end).
-      if (rmMs > 200 && rmMs <= seconds * 1000 + 300) {
-        final nextIdx = _currentIndex + 1;
-        if (nextIdx >= _queue.length) return;
+      if (rmMs > 200 && rmMs <= windowMs) {
         await _startCrossfade(toIndex: nextIdx, durationSeconds: seconds);
       }
     });
@@ -532,9 +657,8 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     if (!Hive.isBoxOpen('settings')) return 5;
     final box = Hive.box('settings');
     // 5 s default if the user has never touched the slider.
-    final base = box.containsKey('crossfadeSeconds')
-        ? (box.get('crossfadeSeconds') as int).clamp(0, 12)
-        : 5;
+    final rawBase = box.get('crossfadeSeconds');
+    final base = rawBase is int ? rawBase.clamp(0, 12) : 5;
     if (base == 0) return 0;
     final auto = box.get('crossfadeAuto', defaultValue: false) as bool;
     if (!auto) return base;
@@ -556,6 +680,22 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
         .get('crossfadeLoudnessMatch', defaultValue: true) as bool;
   }
 
+  bool _fadeDebugEnabled() {
+    if (!Hive.isBoxOpen('settings')) return false;
+    return Hive.box('settings')
+        .get('crossfadeDebug', defaultValue: false) as bool;
+  }
+
+  /// Surface a crossfade lifecycle event. Always logs to the console;
+  /// when the user has flipped the "Show fade events" debug switch it
+  /// also pushes a snackbar via the same error/event channel the shell
+  /// already listens on — so you can *see* whether the fade fired and,
+  /// if it bailed, exactly why.
+  void _fadeDebug(String msg) {
+    debugPrint('[Crossfade] $msg');
+    if (_fadeDebugEnabled()) errorEvents.add('Crossfade: $msg');
+  }
+
   /// Runs a two-player crossfade between the current track (fading out
   /// on `_player`) and the next track (fading in on `_crossfadePlayer`).
   /// After the fade we resync the main player's position to the
@@ -564,16 +704,34 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     required int toIndex,
     required int durationSeconds,
   }) async {
-    if (_crossfading) return;
-    if (toIndex >= _queue.length) return;
+    if (_crossfading || toIndex >= _queue.length) return;
     _crossfading = true;
     _crossfadeWatchdog?.cancel();
 
     final nextTrack = _queue[toIndex];
+    _fadeDebug('firing → "${nextTrack.title}" (${durationSeconds}s)');
+
+    await _ensureUpcomingResolved();
+    final targetConcatIndex = _concatIndexForQueue(toIndex);
+    if (targetConcatIndex == null) {
+      _fadeDebug('bail: next track not in concat window yet');
+      _crossfading = false;
+      _scheduleCrossfade();
+      return;
+    }
+
     final overlay = _crossfadePlayer;
 
     try {
+      // Prefer a cached URL. If the next track's stream isn't warm yet,
+      // resolving it here can stall past the fade window — warn so the
+      // debug overlay makes that visible.
+      final resolveStart = DateTime.now();
       final url = await _yt.resolveAudioUrl(nextTrack.sourceVideoId);
+      final resolveMs = DateTime.now().difference(resolveStart).inMilliseconds;
+      if (resolveMs > 400) {
+        _fadeDebug('slow URL resolve: ${resolveMs}ms (fade window may be lost)');
+      }
       await overlay.setAudioSource(
         AudioSource.uri(Uri.parse(url)),
         preload: true,
@@ -581,6 +739,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       await overlay.setVolume(0.0);
       await overlay.play();
     } catch (e) {
+      _fadeDebug('bail: could not preload next track: $e');
       _crossfading = false;
       errorEvents.add('Could not preload next track for crossfade: $e');
       _scheduleCrossfade();
@@ -597,6 +756,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     final stepInterval =
         Duration(milliseconds: durationSeconds * 1000 ~/ steps);
 
+    var aborted = false;
     for (var i = 1; i <= steps; i++) {
       final t = i / steps;
       // Equal-power curve sounds smoother than a linear ramp.
@@ -607,7 +767,21 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
         await overlay.setVolume(inVol);
       } catch (_) {}
       await Future.delayed(stepInterval);
-      if (!_crossfading) break;
+      if (!_crossfading) {
+        aborted = true;
+        break;
+      }
+    }
+
+    // If stop()/dismiss() interrupted the fade, they already handle
+    // teardown (including restoring _player volume). Bail without
+    // fighting them for control of the players.
+    if (aborted) {
+      try {
+        await overlay.setVolume(0.0);
+        await overlay.pause();
+      } catch (_) {}
+      return;
     }
 
     // Hand playback back to the main player. During the fade the main
@@ -616,8 +790,8 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     // actually is, then restore volume.
     try {
       final overlayPos = overlay.position;
-      if (_player.currentIndex != toIndex) {
-        await _player.seek(overlayPos, index: toIndex);
+      if (_player.currentIndex != targetConcatIndex) {
+        await _player.seek(overlayPos, index: targetConcatIndex);
       } else {
         await _player.seek(overlayPos);
       }
@@ -628,6 +802,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       debugPrint('[Crossfade] handoff failed: $e');
     }
 
+    _fadeDebug('completed → now on "${nextTrack.title}"');
     _crossfading = false;
     _currentIndex = toIndex;
     mediaItem.add(nextTrack.toMediaItem());
@@ -640,27 +815,72 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   //  Shuffle / repeat / sleep
   // ---------------------------------------------------------------------
 
-  void _rebuildShuffleOrder(int currentIndex) {
-    final indices = List.generate(_queue.length, (i) => i)..remove(currentIndex);
-    indices.shuffle(Random());
-    _shuffleOrder = [currentIndex, ...indices];
-  }
+  /// Original (pre-shuffle) queue order, kept so toggling shuffle off
+  /// restores the list the user built.
+  List<Track>? _preShuffleQueue;
 
-  Future<void> toggleShuffle() async {
-    final newValue = !shuffleMode.value;
-    shuffleMode.add(newValue);
-    if (newValue && _queue.isNotEmpty) {
-      _rebuildShuffleOrder(_currentIndex);
-    } else {
-      _shuffleOrder = null;
-    }
-    // Native just_audio also supports shuffle via setShuffleModeEnabled +
-    // shuffle order, but keeping shuffle logic in our layer for now
-    // simplifies the concat-vs-queue index mapping.
+  /// Shuffle by reordering OUR `_queue`, not just_audio's internal
+  /// shuffle. The whole pipeline (up-next, crossfade preload, autoplay
+  /// append) assumes `_queue` is in play order — driving just_audio's
+  /// hidden shuffle order instead left those reading the wrong "next"
+  /// track. Here we keep just_audio strictly linear and manage order
+  /// ourselves, so what shows in "Up next" is exactly what plays.
+  ///
+  /// Enabling shuffles only the *upcoming* tracks (everything after the
+  /// current one), so playback doesn't jump and history stays intact.
+  /// Disabling restores the saved order, keeping the current track
+  /// selected. Routed through the init chain because it rebuilds the
+  /// shared concat window.
+  Future<void> toggleShuffle() {
+    final enable = !shuffleMode.value;
+    shuffleMode.add(enable);
+    return _serializeInit((token) async {
+      // We never use just_audio's own shuffle — keep it off.
+      await _player.setShuffleModeEnabled(false);
+      if (_queue.isEmpty) return;
+
+      final current = currentTrack;
+      if (enable) {
+        _preShuffleQueue = List.of(_queue);
+        final reordered = shuffleUpcoming(_queue, _currentIndex);
+        _queue
+          ..clear()
+          ..addAll(reordered);
+      } else {
+        final saved = _preShuffleQueue;
+        _preShuffleQueue = null;
+        if (saved != null) {
+          final restored = restoreOrder(saved, _queue);
+          _queue
+            ..clear()
+            ..addAll(restored);
+        }
+      }
+
+      // Re-anchor the current index by identity, then rebuild the window
+      // around it and resume from the same position.
+      if (current != null) {
+        final idx = _queue.indexWhere((t) => t.id == current.id);
+        _currentIndex =
+            idx >= 0 ? idx : _currentIndex.clamp(0, _queue.length - 1);
+      }
+      queue.add(_queue.map((t) => t.toMediaItem()).toList());
+
+      if (!_isCurrentRequest(token)) return;
+      final wasPlaying = _player.playing;
+      final pos = _player.position;
+      await _rebuildConcat(startAt: _currentIndex);
+      if (!_isCurrentRequest(token)) return;
+      try {
+        await _player.seek(pos);
+      } catch (_) {}
+      if (wasPlaying && _concat.length > 0) await _player.play();
+      unawaited(_persistQueue());
+    });
   }
 
   Future<void> cycleRepeat() async {
-    final modes = PlaybackRepeat.values;
+    const modes = PlaybackRepeat.values;
     final next = modes[(repeatMode.value.index + 1) % modes.length];
     repeatMode.add(next);
     // Map to just_audio's built-in loop mode too so single-track
@@ -706,7 +926,15 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   @override
   Future<void> stop() async {
+    // Abort any in-progress crossfade and restore the main player's
+    // volume — otherwise stopping mid-fade (while `_player` is ramped
+    // toward 0) leaves it permanently muted on the next play().
+    _crossfading = false;
+    _crossfadeWatchdog?.cancel();
     await _player.stop();
+    try {
+      await _player.setVolume(1.0);
+    } catch (_) {}
     if (_crossfadeLazy != null) await _crossfadeLazy!.stop();
     await super.stop();
   }
@@ -725,12 +953,17 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   /// now-playing item so the mini player disappears. Called when the
   /// user swipes the mini player away.
   Future<void> dismiss() async {
+    _crossfading = false;
+    _crossfadeWatchdog?.cancel();
     try {
       await _player.stop();
+      // Restore volume in case a crossfade was mid-ramp when dismissed.
+      await _player.setVolume(1.0);
       if (_crossfadeLazy != null) await _crossfadeLazy!.stop();
     } catch (_) {}
     _queue.clear();
     _currentIndex = 0;
+    _concatStartIndex = 0;
     try {
       await _concat.clear();
     } catch (_) {}
@@ -747,24 +980,24 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   @override
   Future<void> skipToNext() async {
-    if (_isSkipping) return; // ignore rapid double-taps
+    if (_isSkipping) return;
     _isSkipping = true;
     try {
-      // Fast path: the next item is already materialised in the concat,
-      // so jump instantly without waiting on any network resolution
-      // (that wait was what made the Next button feel "stuck").
-      if (_currentIndex + 1 < _concat.length) {
+      var currentConcatIndex = _player.currentIndex;
+      if (currentConcatIndex != null &&
+          currentConcatIndex + 1 < _concat.length) {
         await _jumpNext();
         return;
       }
-      // Slow path: resolve the next item (and fetch related if we're at
-      // the tail), then jump.
+
       await _ensureUpcomingResolved();
       if (_currentIndex + 1 >= _queue.length) {
         await _maybeAppendRelated();
         await _ensureUpcomingResolved();
       }
-      if (_currentIndex + 1 < _concat.length) {
+      currentConcatIndex = _player.currentIndex;
+      if (currentConcatIndex != null &&
+          currentConcatIndex + 1 < _concat.length) {
         await _jumpNext();
       }
     } finally {
@@ -786,29 +1019,31 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       await _player.seek(Duration.zero);
       return;
     }
+
+    final concatIndex = _player.currentIndex;
+    if (concatIndex != null && concatIndex > 0) {
+      await _player.seekToPrevious();
+      return;
+    }
     if (_currentIndex <= 0) return;
-    await _player.seekToPrevious();
+
+    final wasPlaying = _player.playing;
+    await _rebuildConcat(startAt: _currentIndex - 1);
+    if (wasPlaying && _concat.length > 0) await _player.play();
   }
 
   @override
   Future<void> skipToQueueItem(int index) async {
     if (index < 0 || index >= _queue.length) return;
-    // Show the tapped track immediately, before resolving.
     mediaItem.add(_queue[index].toMediaItem());
-    // If the concat doesn't yet have this index, resolve up to it.
-    while (_concat.length <= index) {
-      final idx = _concat.length;
-      final src = await _makeSource(_queue[idx]);
-      if (src != null) {
-        await _concat.add(src);
-      } else {
-        _queue.removeAt(idx);
-        queue.add(_queue.map((t) => t.toMediaItem()).toList());
-        if (index >= _queue.length) return;
-      }
+
+    final concatIndex = _concatIndexForQueue(index);
+    if (concatIndex != null) {
+      await _player.seek(Duration.zero, index: concatIndex);
+    } else {
+      await _rebuildConcat(startAt: index);
     }
-    await _player.seek(Duration.zero, index: index);
-    await _player.play();
+    if (_concat.length > 0) await _player.play();
   }
 
   @override
@@ -822,15 +1057,18 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   Future<void> playNext(Track track) async {
     final insertAt = (_currentIndex + 1).clamp(0, _queue.length);
     _queue.insert(insertAt, track);
-    queue.add(_queue.map((t) => t.toMediaItem()).toList());
-    // Insert a resolved source at the same position in the concat if
-    // it's within the currently-materialised window.
-    if (insertAt <= _concat.length) {
+
+    final concatInsertIndex = insertAt - _concatStartIndex;
+    if (concatInsertIndex >= 0 && concatInsertIndex <= _concat.length) {
       final src = await _makeSource(track);
       if (src != null) {
-        await _concat.insert(insertAt, src);
+        await _concat.insert(concatInsertIndex, src);
+      } else {
+        _queue.removeAt(insertAt);
+        errorEvents.add('Could not add unavailable track');
       }
     }
+    queue.add(_queue.map((t) => t.toMediaItem()).toList());
   }
 
   Future<void> startRadio(Track seed) async {
@@ -846,7 +1084,7 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     final history = Hive.isBoxOpen('history')
         ? Hive.box<Track>('history').values.toList()
         : <Track>[];
-    final library = ([...libRepo, ...history].toSet().toList())..shuffle();
+    final library = <Track>{...libRepo, ...history}.toList()..shuffle();
     if (library.isEmpty) return;
     final seed = library.first;
 
@@ -856,14 +1094,15 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       related.addAll(fresh);
     } catch (_) {}
 
+    // Interleave library picks with related tracks. Walk both lists in
+    // lockstep and append whatever remains once the shorter runs out, so
+    // no elements are dropped when the two differ greatly in length.
     final mix = <Track>[];
     final lib = library.take(20).toList();
-    for (var i = 0; i < (lib.length + related.length); i++) {
-      if (i.isEven && i ~/ 2 < lib.length) {
-        mix.add(lib[i ~/ 2]);
-      } else if (i.isOdd && i ~/ 2 < related.length) {
-        mix.add(related[i ~/ 2]);
-      }
+    final maxLen = max(lib.length, related.length);
+    for (var i = 0; i < maxLen; i++) {
+      if (i < lib.length) mix.add(lib[i]);
+      if (i < related.length) mix.add(related[i]);
     }
     final unique = mix.toSet().toList();
     if (unique.isEmpty) return;
@@ -875,39 +1114,42 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   @override
   Future<void> removeQueueItemAt(int index) async {
     if (index < 0 || index >= _queue.length) return;
+
+    final concatIndex = _concatIndexForQueue(index);
     _queue.removeAt(index);
-    if (index < _concat.length) {
-      await _concat.removeAt(index);
+    if (concatIndex != null) {
+      await _concat.removeAt(concatIndex);
+    } else if (index < _concatStartIndex) {
+      _concatStartIndex--;
     }
-    if (index < _currentIndex) _currentIndex--;
+
+    if (_queue.isEmpty) {
+      _currentIndex = 0;
+      _concatStartIndex = 0;
+      mediaItem.add(null);
+    } else if (index < _currentIndex) {
+      _currentIndex--;
+    } else if (_currentIndex >= _queue.length) {
+      _currentIndex = _queue.length - 1;
+    }
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
   }
 
-  /// Reorder a queue item (drag-and-drop in the queue sheet). Additive
-  /// and safe — `ConcatenatingAudioSource.move` is the intended API for
-  /// gapless reordering and doesn't interrupt the currently-playing
-  /// item. We keep `_queue`, `_concat`, and `_currentIndex` in sync.
+  /// Reorder a queue item while preserving the materialized window.
   Future<void> moveQueueItem(int oldIndex, int newIndex) async {
     if (oldIndex < 0 || oldIndex >= _queue.length) return;
     if (newIndex < 0 || newIndex >= _queue.length) return;
     if (oldIndex == newIndex) return;
 
+    final oldConcatIndex = _concatIndexForQueue(oldIndex);
+    final newConcatIndex = _concatIndexForQueue(newIndex);
+    final playingTrack = currentTrack;
+    final currentPosition = _player.position;
+    final wasPlaying = _player.playing;
+
     final track = _queue.removeAt(oldIndex);
     _queue.insert(newIndex, track);
 
-    // Mirror into the materialised concat window when both indices are
-    // within it (so the live gapless playlist stays aligned).
-    if (oldIndex < _concat.length && newIndex < _concat.length) {
-      try {
-        await _concat.move(oldIndex, newIndex);
-      } catch (_) {}
-    } else {
-      // One side is outside the resolved window — drop the resolved
-      // tail and let it re-resolve lazily from the new order.
-      // (Cheap + safe: only affects not-yet-played upcoming items.)
-    }
-
-    // Keep the "currently playing" pointer on the same track.
     if (oldIndex == _currentIndex) {
       _currentIndex = newIndex;
     } else if (oldIndex < _currentIndex && newIndex >= _currentIndex) {
@@ -915,6 +1157,23 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
     } else if (oldIndex > _currentIndex && newIndex <= _currentIndex) {
       _currentIndex++;
     }
+
+    if (oldConcatIndex != null && newConcatIndex != null) {
+      await _concat.move(oldConcatIndex, newConcatIndex);
+    } else {
+      final sameUnmaterializedSide = oldConcatIndex == null &&
+          newConcatIndex == null &&
+          ((oldIndex < _concatStartIndex && newIndex < _concatStartIndex) ||
+              (oldIndex >= _concatStartIndex + _concat.length &&
+                  newIndex >= _concatStartIndex + _concat.length));
+      if (!sameUnmaterializedSide && playingTrack != null) {
+        final restoredIndex = _queue.indexOf(playingTrack);
+        await _rebuildConcat(startAt: restoredIndex);
+        await _player.seek(currentPosition);
+        if (wasPlaying && _concat.length > 0) await _player.play();
+      }
+    }
+
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
   }
 
@@ -924,27 +1183,36 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   String? _warmedVideoId;
 
-  Future<void> prepareForBackgroundHoist(Track track) async {
-    if (_warmedVideoId == track.sourceVideoId) return;
+  Future<void> prepareForBackgroundHoist(Track track) {
+    if (_warmedVideoId == track.sourceVideoId) return Future<void>.value();
     _warmedVideoId = track.sourceVideoId;
-    try {
-      final url = await _yt.resolveAudioUrl(track.sourceVideoId);
-      if (_player.playing) return; // don't clobber active playback
-      _queue
-        ..clear()
-        ..add(track);
-      _currentIndex = 0;
-      queue.add(_queue.map((t) => t.toMediaItem()).toList());
-      mediaItem.add(track.toMediaItem());
-      await _concat.clear();
-      await _concat
-          .add(AudioSource.uri(Uri.parse(url), tag: track.toMediaItem()));
-      await _player.seek(Duration.zero, index: 0);
-      await _player.setVolume(0.0);
-    } catch (e) {
-      debugPrint('[Hoist] warm failed: $e');
-      _warmedVideoId = null;
-    }
+    // Join the same serialization chain as setQueue/playWithAutoplay so
+    // a hoist warm-up can't interleave its _concat.clear()/add with a
+    // concurrent tap and leave a half-built window.
+    return _serializeInit((token) async {
+      try {
+        final url = await _yt.resolveAudioUrl(track.sourceVideoId);
+        if (_player.playing) return; // don't clobber active playback
+        // A real tap superseded this warm-up — let it win.
+        if (!_isCurrentRequest(token)) return;
+        _queue
+          ..clear()
+          ..add(track);
+        _currentIndex = 0;
+        _concatStartIndex = 0;
+        queue.add(_queue.map((t) => t.toMediaItem()).toList());
+        mediaItem.add(track.toMediaItem());
+        await _concat.clear();
+        if (!_isCurrentRequest(token)) return;
+        await _concat
+            .add(AudioSource.uri(Uri.parse(url), tag: track.toMediaItem()));
+        await _player.seek(Duration.zero, index: 0);
+        await _player.setVolume(0.0);
+      } catch (e) {
+        debugPrint('[Hoist] warm failed: $e');
+        _warmedVideoId = null;
+      }
+    });
   }
 
   Future<void> resumeWarmedHoist({required Duration startAt}) async {
@@ -973,8 +1241,6 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
   AudioPlayer get rawPlayer => _player;
   List<Track> get currentQueue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
-
-  bool get isStalled => false; // Legacy field; ConcatSource handles stalls natively.
 
   final BehaviorSubject<ProgressData> _progressSubject =
       BehaviorSubject<ProgressData>.seeded(
@@ -1023,10 +1289,9 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
 
   Stream<ProgressData> get progressStream => _progressSubject.stream;
 
-  Track? get currentTrack =>
-      _currentIndex >= 0 && _currentIndex < _queue.length
-          ? _queue[_currentIndex]
-          : null;
+  Track? get currentTrack => _currentIndex >= 0 && _currentIndex < _queue.length
+      ? _queue[_currentIndex]
+      : null;
 
   // ---------------------------------------------------------------------
   //  Internal
@@ -1061,6 +1326,33 @@ class MelodyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler
       queueIndex: _currentIndex,
     ));
   }
+
+  /// Release every long-lived resource this handler owns. Not part of a
+  /// normal app session (the handler lives for the whole process), but
+  /// prevents leaks if it's ever recreated (e.g. hot restart, tests).
+  Future<void> onClose() async {
+    _crossfadeWatchdog?.cancel();
+    _sleepTimerTask?.cancel();
+    await _eventSub?.cancel();
+    await _stateSub?.cancel();
+    await _indexSub?.cancel();
+    await _durationSub?.cancel();
+    await _progressPosSub?.cancel();
+    await _progressDurSub?.cancel();
+    await _progressPlaySub?.cancel();
+    await _player.dispose();
+    await _crossfadeLazy?.dispose();
+    await shuffleMode.close();
+    await repeatMode.close();
+    await sleepTimer.close();
+    await errorEvents.close();
+    await _progressSubject.close();
+    _yt.dispose();
+  }
+
+  /// Public converter so providers can map the broadcast `queue` of
+  /// MediaItems back into Tracks for the UI.
+  Track trackFromMediaItem(MediaItem mediaItem) => _trackFromMediaItem(mediaItem);
 
   Track _trackFromMediaItem(MediaItem mediaItem) => Track(
         id: mediaItem.id,

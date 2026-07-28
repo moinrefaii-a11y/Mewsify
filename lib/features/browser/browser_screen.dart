@@ -1,6 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/providers.dart';
 
@@ -28,17 +32,33 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
   bool _loading = true;
   WebUri? _currentUri;
 
+  static final _videoIdPattern = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
+  bool _isTrustedYouTubeUri(Uri? uri) {
+    if (uri == null || uri.scheme != 'https') return false;
+    final host = uri.host.toLowerCase();
+    return host == 'youtu.be' ||
+        host == 'youtube.com' ||
+        host.endsWith('.youtube.com');
+  }
+
   String? _extractVideoId(Uri uri) {
-    if (uri.host.contains('youtube.com')) {
-      final v = uri.queryParameters['v'];
-      if (v != null && v.isNotEmpty) return v;
-      final segs = uri.pathSegments;
-      final shortsIdx = segs.indexOf('shorts');
-      if (shortsIdx != -1 && shortsIdx + 1 < segs.length) return segs[shortsIdx + 1];
-    } else if (uri.host == 'youtu.be' && uri.pathSegments.isNotEmpty) {
-      return uri.pathSegments.first;
+    if (!_isTrustedYouTubeUri(uri)) return null;
+    String? candidate;
+    if (uri.host.toLowerCase() == 'youtu.be' && uri.pathSegments.isNotEmpty) {
+      candidate = uri.pathSegments.first;
+    } else {
+      candidate = uri.queryParameters['v'];
+      if (candidate == null) {
+        final shortsIndex = uri.pathSegments.indexOf('shorts');
+        if (shortsIndex >= 0 && shortsIndex + 1 < uri.pathSegments.length) {
+          candidate = uri.pathSegments[shortsIndex + 1];
+        }
+      }
     }
-    return null;
+    return candidate != null && _videoIdPattern.hasMatch(candidate)
+        ? candidate
+        : null;
   }
 
   /// Kick off audio-URL resolution the instant the browser loads a
@@ -57,14 +77,23 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     if (uri == null) return;
     final id = _extractVideoId(uri);
     if (id == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Open a video first, then tap here')),
-      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Open a video first, then tap here')),
+        );
+      }
       return;
     }
     try {
       final yt = ref.read(youtubeSourceProvider);
-      final track = await yt.getTrack(id);
+      // Bound the resolve so a slow/failing InnerTube client can't leave
+      // the "Play in MewSify" tap hanging with no feedback — surface a
+      // timeout as a normal error the catch below reports.
+      final track = await yt.getTrack(id).timeout(
+            const Duration(seconds: 12),
+            onTimeout: () =>
+                throw TimeoutException('Timed out resolving this video'),
+          );
       await ref.read(audioHandlerProvider).playWithAutoplay(track);
       await ref.read(libraryProvider).recordPlay(track);
       if (mounted) {
@@ -148,18 +177,14 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
           '.videoAdUiSkipButton'
         ];
 
-        function tick() {
+        // Fast path: only the cheap ad detection + skip. This must stay
+        // responsive so ads are cut quickly, but it does NO full-DOM
+        // sweeps, so it barely competes with the video decoder. Running
+        // the heavy getElementsByTagName sweep at this cadence was what
+        // starved the WebView's decode thread and made the video "stick,
+        // then play after a delay".
+        function skipTick() {
           try {
-            // 1) Remove any static-ad renderers.
-            for (var i = 0; i < STATIC_AD_TAGS.length; i++) {
-              var nodes = document.getElementsByTagName(STATIC_AD_TAGS[i]);
-              for (var j = nodes.length - 1; j >= 0; j--) {
-                nodes[j].remove();
-              }
-            }
-            // 2) If an ad is showing right now: fast-forward the <video>
-            // to its own duration (which YouTube's player interprets
-            // as "ad complete") and click any skip button that's up.
             if (document.querySelector('.ad-showing') ||
                 document.querySelector('.ad-interrupting') ||
                 document.querySelector('.ytp-ad-player-overlay')) {
@@ -175,8 +200,25 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
           } catch (e) {}
         }
 
-        setInterval(tick, 100);
-        tick();
+        // Slow path: strip the static "sponsored" renderer nodes. These
+        // are feed decorations, not the player — removing them once a
+        // second is plenty and keeps the expensive tag sweep off the
+        // decode-critical path.
+        function sweepTick() {
+          try {
+            for (var i = 0; i < STATIC_AD_TAGS.length; i++) {
+              var nodes = document.getElementsByTagName(STATIC_AD_TAGS[i]);
+              for (var j = nodes.length - 1; j >= 0; j--) {
+                nodes[j].remove();
+              }
+            }
+          } catch (e) {}
+        }
+
+        setInterval(skipTick, 250);
+        setInterval(sweepTick, 1000);
+        skipTick();
+        sweepTick();
 
         // Poll video position every 500 ms and post to Dart so the
         // shell can seek native audio to the right spot when we hoist.
@@ -236,16 +278,21 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                   onPressed: () => _controller?.reload(),
                 ),
                 const Spacer(),
-                const Text('Browse YouTube', style: TextStyle(fontWeight: FontWeight.w700)),
+                const Text('Browse YouTube',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
                 const Spacer(),
                 IconButton(
                   tooltip: 'Play current video in MewSify',
                   icon: const Icon(Icons.library_music_outlined),
-                  onPressed: _playCurrentInApp,
+                  onPressed: () {
+                    HapticFeedback.mediumImpact();
+                    _playCurrentInApp();
+                  },
                 ),
                 IconButton(
                   icon: const Icon(Icons.home),
-                  onPressed: () => _controller?.loadUrl(urlRequest: URLRequest(url: _initialUrl)),
+                  onPressed: () => _controller?.loadUrl(
+                      urlRequest: URLRequest(url: _initialUrl)),
                 ),
               ],
             ),
@@ -260,7 +307,7 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 javaScriptEnabled: true,
                 mediaPlaybackRequiresUserGesture: false,
                 allowsInlineMediaPlayback: true,
-                useShouldOverrideUrlLoading: false,
+                useShouldOverrideUrlLoading: true,
                 // Fixes the "black video + audio only" bug: Android's
                 // default WebView surface (virtual display) can't
                 // composite the video layer. Hybrid composition +
@@ -269,6 +316,16 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 useHybridComposition: true,
                 hardwareAcceleration: true,
               ),
+              shouldOverrideUrlLoading: (_, navigationAction) async {
+                final uri = navigationAction.request.url;
+                if (_isTrustedYouTubeUri(uri)) {
+                  return NavigationActionPolicy.ALLOW;
+                }
+                if (uri != null) {
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+                }
+                return NavigationActionPolicy.CANCEL;
+              },
               onWebViewCreated: (controller) {
                 _controller = controller;
                 // Receive position updates from the injected poller so
@@ -277,6 +334,7 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 controller.addJavaScriptHandler(
                   handlerName: 'onBrowseVideoPos',
                   callback: (args) {
+                    if (!_isTrustedYouTubeUri(_currentUri)) return null;
                     if (args.isNotEmpty && args.first is num) {
                       final pos = (args.first as num).toDouble();
                       ref.read(browserVideoPositionProvider.notifier).state =
@@ -299,7 +357,9 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                     uri?.toString();
                 _prewarmIfWatchPage(uri);
                 _canGoBack = await controller.canGoBack();
-                await _applyAdSkipAndCleanup(controller);
+                if (_isTrustedYouTubeUri(uri)) {
+                  await _applyAdSkipAndCleanup(controller);
+                }
                 if (mounted) setState(() => _loading = false);
               },
               onUpdateVisitedHistory: (_, uri, __) {

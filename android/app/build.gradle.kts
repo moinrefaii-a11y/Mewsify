@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.melody"
+    namespace = "com.mewsify.app"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -15,7 +15,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.melody"
+        applicationId = "com.mewsify.app"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

@@ -15,8 +15,8 @@ import '../../services/audio_handler.dart';
 /// into the media itself) and play it muted in a `video_player`
 /// widget. The audio keeps coming from just_audio, which stays the
 /// source of truth for position, pause/play, and track transitions.
-/// A ~250 ms correction loop pulls the video back into lockstep
-/// whenever it drifts.
+/// A correction loop (see [_VideoViewState._startSyncLoop]) pulls the
+/// video back into lockstep whenever it drifts.
 ///
 /// Adds:
 ///   • A fullscreen button that opens the video in landscape
@@ -193,12 +193,13 @@ class _VideoViewState extends ConsumerState<VideoView> {
     }
   }
 
-  /// Runs while the widget is alive. Every 250 ms:
+  /// Runs while the widget is alive. Every 500 ms:
   ///   * mirrors audio play/pause onto the video
-  ///   * corrects video position when it's drifted > 300 ms (and > 150
-  ///     ms during the first two seconds, where drift is most visible),
-  ///     unless the video is currently buffering (in which case we let
-  ///     it catch up on its own instead of stacking seeks).
+  ///   * corrects video position only when it's drifted > 900 ms, unless
+  ///     the video is currently buffering (in which case we let it catch
+  ///     up on its own instead of stacking seeks). Frequent small seeks
+  ///     re-buffer a frame each time and were the cause of stutter, so a
+  ///     slow sub-second drift is left alone.
   void _startSyncLoop() {
     _syncTimer?.cancel();
     final handler = ref.read(audioHandlerProvider);
@@ -281,8 +282,10 @@ class _VideoViewState extends ConsumerState<VideoView> {
     _hideTimer?.cancel();
     _teardown();
     widget.onPositionChange?.call(Duration.zero);
-    final container = ProviderScope.containerOf(context, listen: false);
-    container.read(videoPlayingProvider.notifier).state = false;
+    // In a ConsumerState, `ref` remains valid through dispose(); use it
+    // directly rather than reaching into inherited widgets via `context`,
+    // which is fragile during teardown.
+    ref.read(videoPlayingProvider.notifier).state = false;
     super.dispose();
   }
 

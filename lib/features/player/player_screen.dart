@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:share_plus/share_plus.dart';
@@ -11,6 +12,8 @@ import '../../data/models/track.dart';
 import '../../services/audio_handler.dart';
 import '../../services/palette_service.dart';
 import '../../services/pip_service.dart';
+import '../../widgets/marquee_text.dart';
+import '../../widgets/pressable.dart';
 import '../../widgets/track_artwork.dart';
 import 'crossfade_sheet.dart';
 import 'queue_sheet.dart';
@@ -27,8 +30,14 @@ class PlayerScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // NOTE: deliberately do NOT watch progressProvider here. Position
+    // ticks fire several times a second; watching them at this level
+    // rebuilt the whole screen — including the heavy blurred backdrop
+    // and its drift animation — on every tick, which is what made the
+    // mini→full-player transition flutter/stutter before settling.
+    // Only _Scrubber and _Transport consume progress, and they watch it
+    // themselves so a tick repaints just those small widgets.
     final trackAsync = ref.watch(currentTrackProvider);
-    final progressAsync = ref.watch(progressProvider);
 
     return Scaffold(
       backgroundColor: Theme.of(context).colorScheme.surface,
@@ -82,12 +91,10 @@ class PlayerScreen extends ConsumerWidget {
                       _TitleBlock(track: track),
                       const SizedBox(height: 16),
                       _Scrubber(
-                        progress: progressAsync.valueOrNull,
                         onSeek: (p) => ref.read(audioHandlerProvider).seek(p),
                       ),
                       const SizedBox(height: 8),
                       _Transport(
-                        playing: progressAsync.valueOrNull?.playing ?? false,
                         handler: ref.read(audioHandlerProvider),
                       ),
                       const SizedBox(height: 8),
@@ -332,29 +339,54 @@ class _Header extends StatelessWidget {
   }
 }
 
-/// Now Playing artwork with horizontal swipe-to-skip support and a
-/// Hero tag for the smooth transition from the mini player.
-class _Artwork extends ConsumerWidget {
+/// Now Playing artwork with tactile swipe-to-skip and a Hero tag for the
+/// smooth transition from the mini player.
+///
+/// While you drag horizontally the art follows your finger; releasing
+/// past a small threshold (or with a flick) skips, and the art springs
+/// back. When the track actually changes, the artwork cross-dissolves
+/// (fade + gentle scale) instead of snapping — matching the title
+/// crossfade for one cohesive, smooth transition.
+class _Artwork extends ConsumerStatefulWidget {
   final String url;
   const _Artwork({required this.url});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_Artwork> createState() => _ArtworkState();
+}
+
+class _ArtworkState extends ConsumerState<_Artwork> {
+  double _dragDx = 0;
+
+  // Distance / flick thresholds that count as a deliberate skip.
+  static const _skipDistance = 64.0;
+  static const _flickVelocity = 400.0;
+
+  @override
+  Widget build(BuildContext context) {
     final handler = ref.read(audioHandlerProvider);
     return GestureDetector(
+      onHorizontalDragUpdate: (d) => setState(() => _dragDx += d.delta.dx),
       onHorizontalDragEnd: (details) {
         final v = details.primaryVelocity ?? 0;
-        if (v < -250) {
+        if (_dragDx < -_skipDistance || v < -_flickVelocity) {
           handler.skipToNext();
-        } else if (v > 250) {
+        } else if (_dragDx > _skipDistance || v > _flickVelocity) {
           handler.skipToPrevious();
         }
+        setState(() => _dragDx = 0);
       },
       child: Hero(
         tag: 'now-playing-art',
         child: Material(
           type: MaterialType.transparency,
-          child: Container(
+          // Follows the finger while dragging (duration 0), springs back
+          // smoothly on release.
+          child: AnimatedContainer(
+            duration: Duration(milliseconds: _dragDx == 0 ? 260 : 0),
+            curve: Curves.easeOutCubic,
+            transform: Matrix4.translationValues(_dragDx, 0, 0),
+            transformAlignment: Alignment.center,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(20),
               boxShadow: [
@@ -365,10 +397,23 @@ class _Artwork extends ConsumerWidget {
                 ),
               ],
             ),
-            child: TrackArtwork(
-              url: url,
-              highRes: true,
-              borderRadius: BorderRadius.circular(20),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 350),
+              switchInCurve: Curves.easeOut,
+              switchOutCurve: Curves.easeIn,
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: ScaleTransition(
+                  scale: Tween(begin: 0.94, end: 1.0).animate(anim),
+                  child: child,
+                ),
+              ),
+              child: TrackArtwork(
+                key: ValueKey(widget.url),
+                url: widget.url,
+                highRes: true,
+                borderRadius: BorderRadius.circular(20),
+              ),
             ),
           ),
         ),
@@ -391,39 +436,59 @@ class _TitleBlock extends ConsumerWidget {
         return Row(
           children: [
             Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    track.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.3,
+              // Crossfade the whole title/artist block when the track
+              // changes, so switching songs dissolves instead of snapping
+              // (Spotify's Now Playing does the same). Keyed by track id.
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 350),
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: child,
+                ),
+                child: Column(
+                  key: ValueKey(track.id),
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Marquee so long titles scroll into view instead of
+                    // truncating with an ellipsis.
+                    MarqueeText(
+                      track.title,
+                      style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    track.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14,
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                    const SizedBox(height: 6),
+                    Text(
+                      track.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
             IconButton(
               iconSize: 28,
-              icon: Icon(
-                isFav ? Icons.favorite : Icons.favorite_border,
-                color: isFav ? Theme.of(context).colorScheme.primary : null,
+              icon: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 240),
+                transitionBuilder: (child, anim) =>
+                    ScaleTransition(scale: anim, child: child),
+                child: Icon(
+                  isFav ? Icons.favorite : Icons.favorite_border,
+                  key: ValueKey(isFav),
+                  color: isFav ? Theme.of(context).colorScheme.primary : null,
+                ),
               ),
-              onPressed: () => library.toggleFavorite(track),
+              onPressed: () {
+                HapticFeedback.mediumImpact();
+                library.toggleFavorite(track);
+              },
             ),
           ],
         );
@@ -433,9 +498,8 @@ class _TitleBlock extends ConsumerWidget {
 }
 
 class _Scrubber extends ConsumerStatefulWidget {
-  final ProgressData? progress;
   final ValueChanged<Duration> onSeek;
-  const _Scrubber({required this.progress, required this.onSeek});
+  const _Scrubber({required this.onSeek});
 
   @override
   ConsumerState<_Scrubber> createState() => _ScrubberState();
@@ -451,9 +515,12 @@ class _ScrubberState extends ConsumerState<_Scrubber> {
   Widget build(BuildContext context) {
     // Same scrubber in video and audio modes — audio is the master
     // timeline that the video slaves to, so scrubbing here also scrubs
-    // the video.
-    final pos = widget.progress?.position ?? Duration.zero;
-    final dur = widget.progress?.duration ?? Duration.zero;
+    // the video. We watch progress HERE (not in the parent) so a
+    // per-second position tick repaints only the scrubber, not the whole
+    // player + blurred backdrop.
+    final progress = ref.watch(progressProvider).valueOrNull;
+    final pos = progress?.position ?? Duration.zero;
+    final dur = progress?.duration ?? Duration.zero;
     return _build(pos: pos, dur: dur, onSeek: widget.onSeek);
   }
 
@@ -527,9 +594,8 @@ class _ScrubberState extends ConsumerState<_Scrubber> {
 }
 
 class _Transport extends ConsumerStatefulWidget {
-  final bool playing;
   final MelodyAudioHandler handler;
-  const _Transport({required this.playing, required this.handler});
+  const _Transport({required this.handler});
 
   @override
   ConsumerState<_Transport> createState() => _TransportState();
@@ -540,16 +606,7 @@ class _TransportState extends ConsumerState<_Transport>
   late final AnimationController _playAnim = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 200),
-    value: widget.playing ? 1.0 : 0.0,
   );
-
-  @override
-  void didUpdateWidget(covariant _Transport old) {
-    super.didUpdateWidget(old);
-    if (widget.playing != old.playing) {
-      widget.playing ? _playAnim.forward() : _playAnim.reverse();
-    }
-  }
 
   @override
   void dispose() {
@@ -560,6 +617,18 @@ class _TransportState extends ConsumerState<_Transport>
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    // Watch progress here (not in the parent) so the play/pause state
+    // rebuilds only this transport row, not the whole player.
+    final playing = ref.watch(progressProvider).valueOrNull?.playing ?? false;
+    // Drive the play↔pause morph without a didUpdateWidget hop — sync the
+    // controller to the latest playing state each build.
+    if (playing && _playAnim.status != AnimationStatus.forward &&
+        _playAnim.value != 1.0) {
+      _playAnim.forward();
+    } else if (!playing && _playAnim.status != AnimationStatus.reverse &&
+        _playAnim.value != 0.0) {
+      _playAnim.reverse();
+    }
     final shuffle = ref.watch(shuffleModeProvider).valueOrNull ?? false;
     final repeat = ref.watch(repeatModeProvider).valueOrNull ?? PlaybackRepeat.off;
 
@@ -580,38 +649,63 @@ class _TransportState extends ConsumerState<_Transport>
           iconSize: 24,
           color: shuffle ? accent : null,
           icon: const Icon(Icons.shuffle),
-          onPressed: widget.handler.toggleShuffle,
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            widget.handler.toggleShuffle();
+          },
         ),
         IconButton(
           iconSize: 36,
           icon: const Icon(Icons.skip_previous),
-          onPressed: widget.handler.skipToPrevious,
+          onPressed: () {
+            HapticFeedback.lightImpact();
+            widget.handler.skipToPrevious();
+          },
         ),
-        Container(
-          decoration: BoxDecoration(color: accent, shape: BoxShape.circle),
-          padding: const EdgeInsets.all(10),
-          child: IconButton(
-            iconSize: 38,
-            color: onAccent,
-            icon: AnimatedIcon(
+        Pressable(
+          scale: 0.9,
+          onTap: () {
+            HapticFeedback.mediumImpact();
+            playing ? widget.handler.pause() : widget.handler.play();
+          },
+          child: Container(
+            decoration: BoxDecoration(
+              color: accent,
+              shape: BoxShape.circle,
+              boxShadow: [
+                BoxShadow(
+                  color: accent.withValues(alpha: 0.45),
+                  blurRadius: 22,
+                  spreadRadius: 1,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            padding: const EdgeInsets.all(20),
+            child: AnimatedIcon(
               icon: AnimatedIcons.play_pause,
               progress: _playAnim,
+              size: 38,
+              color: onAccent,
             ),
-            onPressed: () {
-              widget.playing ? widget.handler.pause() : widget.handler.play();
-            },
           ),
         ),
         IconButton(
           iconSize: 36,
           icon: const Icon(Icons.skip_next),
-          onPressed: widget.handler.skipToNext,
+          onPressed: () {
+            HapticFeedback.lightImpact();
+            widget.handler.skipToNext();
+          },
         ),
         IconButton(
           iconSize: 24,
           color: repeat == PlaybackRepeat.off ? null : accent,
           icon: Icon(_repeatIcon(repeat)),
-          onPressed: widget.handler.cycleRepeat,
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            widget.handler.cycleRepeat();
+          },
         ),
       ],
     );
@@ -728,10 +822,19 @@ class _UpNextPeek extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final handler = ref.watch(audioHandlerProvider);
-    final queue = handler.currentQueue;
-    final current = handler.currentIndex;
-    if (queue.isEmpty || current + 1 >= queue.length) {
+    final handler = ref.read(audioHandlerProvider);
+    // Watch the queue + current track so this rebuilds the moment the
+    // queue changes (reorder, autoplay-append, shuffle) instead of
+    // showing a stale "up next" until some unrelated rebuild.
+    final queue = ref.watch(queueProvider).valueOrNull ?? const <Track>[];
+    final currentTrack = ref.watch(currentTrackProvider).valueOrNull;
+    if (queue.isEmpty || currentTrack == null) {
+      return const SizedBox.shrink();
+    }
+    // Locate the current track by identity; queue order is play order.
+    final currentIdx = queue.indexWhere((t) => t.id == currentTrack.id);
+    final current = currentIdx >= 0 ? currentIdx : handler.currentIndex;
+    if (current + 1 >= queue.length) {
       return const SizedBox.shrink();
     }
     final upNext = queue.skip(current + 1).take(3).toList();
@@ -785,7 +888,7 @@ class _UpNextPeek extends ConsumerWidget {
             separatorBuilder: (_, __) => const SizedBox(width: 8),
             itemBuilder: (_, i) {
               final track = upNext[i];
-              return GestureDetector(
+              return Pressable(
                 onTap: () => handler.skipToQueueItem(current + 1 + i),
                 child: Container(
                   width: 220,

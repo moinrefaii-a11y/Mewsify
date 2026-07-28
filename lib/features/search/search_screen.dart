@@ -10,6 +10,7 @@ import '../../core/providers.dart';
 import '../../data/models/track.dart';
 import '../../data/sources/piped_source.dart';
 import '../../data/sources/youtube_source.dart';
+import '../../widgets/pressable.dart';
 import '../../widgets/track_actions_sheet.dart';
 import '../../widgets/track_tile.dart';
 import '../artist/artist_screen.dart';
@@ -47,8 +48,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     SearchCategory.artists,
   ];
 
-  Box<String> get _recentSearches =>
-      Hive.box<String>('recent_searches');
+  Box<String> get _recentSearches => Hive.box<String>('recent_searches');
 
   List<String> _recentList() {
     final raw = _recentSearches.values.toList();
@@ -61,7 +61,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     final box = _recentSearches;
     // De-dupe: remove any existing match before pushing the new one to
     // the end so "most recently used" is always at the top.
-    final keysToDelete = box.toMap().entries
+    final keysToDelete = box
+        .toMap()
+        .entries
         .where((e) => e.value.toLowerCase() == query.toLowerCase())
         .map((e) => e.key)
         .toList();
@@ -99,7 +101,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
       _resultsByCategory.clear();
       return;
     }
-    _debounce = Timer(const Duration(milliseconds: 350), () => _runSearch(value));
+    _debounce =
+        Timer(const Duration(milliseconds: 350), () => _runSearch(value));
   }
 
   Future<void> _runSearch(String query) async {
@@ -139,7 +142,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
         await ref.read(audioHandlerProvider).setQueue(tracks);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Loaded ${tracks.length} tracks from playlist')),
+            SnackBar(
+                content: Text('Loaded ${tracks.length} tracks from playlist')),
           );
         }
         _resultsByCategory[SearchCategory.songs] = tracks;
@@ -183,7 +187,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
       if (!_voiceReady) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Microphone permission needed for voice search')),
+            const SnackBar(
+                content: Text('Microphone permission needed for voice search')),
           );
         }
         return;
@@ -198,8 +203,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
           _runSearch(result.recognizedWords);
         }
       },
-      listenFor: const Duration(seconds: 8),
-      pauseFor: const Duration(seconds: 2),
+      listenOptions: stt.SpeechListenOptions(
+        listenFor: const Duration(seconds: 8),
+        pauseFor: const Duration(seconds: 2),
+      ),
     );
   }
 
@@ -313,11 +320,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Text(
-            cat == SearchCategory.all
-              ? 'No results'
-              : 'No ${cat.name} found',
+            cat == SearchCategory.all ? 'No results' : 'No ${cat.name} found',
             style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5),
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: 0.5),
             ),
           ),
         ),
@@ -380,7 +388,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
                         letterSpacing: 1.4,
-                        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: 0.7),
                       ),
                     ),
                     const Spacer(),
@@ -416,7 +427,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                   fontSize: 11,
                   fontWeight: FontWeight.w800,
                   letterSpacing: 1.4,
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: 0.7),
                 ),
               ),
             ),
@@ -471,7 +485,7 @@ class _BrowseCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return Pressable(
       onTap: onTap,
       child: Container(
         padding: const EdgeInsets.all(14),
@@ -553,7 +567,7 @@ class _ArtistsGrid extends StatelessWidget {
         // for fallback dedup entries it's the track artist field.
         final isChannel = t.id.startsWith('ytch:');
         final displayName = isChannel ? t.title : t.artist;
-        return GestureDetector(
+        return Pressable(
           onTap: () => Navigator.of(context).push(MaterialPageRoute(
             builder: (_) => ArtistScreen(
               artistName: displayName,
@@ -572,7 +586,8 @@ class _ArtistsGrid extends StatelessWidget {
                   errorBuilder: (_, __, ___) => Container(
                     width: 90,
                     height: 90,
-                    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                    color:
+                        Theme.of(context).colorScheme.surfaceContainerHighest,
                     child: const Icon(Icons.person, size: 40),
                   ),
                 ),
@@ -583,7 +598,8 @@ class _ArtistsGrid extends StatelessWidget {
                 maxLines: 2,
                 textAlign: TextAlign.center,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                style:
+                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
               ),
             ],
           ),

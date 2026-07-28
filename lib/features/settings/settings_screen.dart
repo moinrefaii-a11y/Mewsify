@@ -8,7 +8,8 @@ import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../player/sleep_timer_sheet.dart';
 
-bool get _isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+bool get _isAndroid =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
@@ -24,7 +25,10 @@ class SettingsScreen extends ConsumerWidget {
             padding: EdgeInsets.fromLTRB(20, 20, 20, 12),
             child: Text(
               'Settings',
-              style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800, letterSpacing: -0.5),
+              style: TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.5),
             ),
           ),
 
@@ -59,7 +63,8 @@ class SettingsScreen extends ConsumerWidget {
                   if (!granted) {
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Overlay permission denied')),
+                        const SnackBar(
+                            content: Text('Overlay permission denied')),
                       );
                     }
                     return;
@@ -74,7 +79,6 @@ class SettingsScreen extends ConsumerWidget {
               },
             ),
 
-
           const Divider(),
           const _SectionLabel('Library'),
           ListTile(
@@ -85,10 +89,15 @@ class SettingsScreen extends ConsumerWidget {
                 context: context,
                 builder: (_) => AlertDialog(
                   title: const Text('Clear history?'),
-                  content: const Text('This removes all entries from your Recently Played list.'),
+                  content: const Text(
+                      'This removes all entries from your Recently Played list.'),
                   actions: [
-                    TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-                    FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Clear')),
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('Cancel')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('Clear')),
                   ],
                 ),
               );
@@ -108,13 +117,15 @@ class SettingsScreen extends ConsumerWidget {
           const ListTile(
             leading: Icon(Icons.info_outline),
             title: Text('MewSify'),
-            subtitle: Text('Cross-platform YouTube music streamer.\nLearning project demonstrating background\naudio + InnerTube extraction.'),
+            subtitle: Text(
+                'Cross-platform YouTube music streamer.\nLearning project demonstrating background\naudio + InnerTube extraction.'),
             isThreeLine: true,
           ),
           const ListTile(
             leading: Icon(Icons.code),
             title: Text('Built with'),
-            subtitle: Text('Flutter, just_audio, audio_service, youtube_explode_dart, Riverpod, Hive'),
+            subtitle: Text(
+                'Flutter, just_audio, audio_service, youtube_explode_dart, Riverpod, Hive'),
             isThreeLine: true,
           ),
           const SizedBox(height: 80),
@@ -145,7 +156,6 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-
 class _ThemeModeTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -158,19 +168,23 @@ class _ThemeModeTile extends ConsumerWidget {
       onTap: () => showModalBottomSheet(
         context: context,
         builder: (_) => SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: ThemeMode.values.map((m) {
-              return RadioListTile<ThemeMode>(
-                title: Text(_label(m)),
-                value: m,
-                groupValue: mode,
-                onChanged: (v) {
-                  if (v != null) ref.read(themeModeProvider.notifier).set(v);
-                  Navigator.pop(context);
-                },
-              );
-            }).toList(),
+          child: RadioGroup<ThemeMode>(
+            groupValue: mode,
+            onChanged: (value) {
+              if (value != null) {
+                ref.read(themeModeProvider.notifier).set(value);
+              }
+              Navigator.pop(context);
+            },
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: ThemeMode.values.map((themeMode) {
+                return RadioListTile<ThemeMode>(
+                  title: Text(_label(themeMode)),
+                  value: themeMode,
+                );
+              }).toList(),
+            ),
           ),
         ),
       ),
@@ -205,7 +219,10 @@ class _AccentColorRow extends ConsumerWidget {
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.7),
+                color: Theme.of(context)
+                    .colorScheme
+                    .onSurface
+                    .withValues(alpha: 0.7),
               ),
             ),
           ),
@@ -213,9 +230,11 @@ class _AccentColorRow extends ConsumerWidget {
             spacing: 12,
             runSpacing: 12,
             children: MelodyTheme.seedPalette.map((seed) {
-              final isSelected = selected == seed.color.value;
+              final isSelected = selected == seed.color.toARGB32();
               return GestureDetector(
-                onTap: () => ref.read(themeSeedProvider.notifier).set(seed.color.value),
+                onTap: () => ref
+                    .read(themeSeedProvider.notifier)
+                    .set(seed.color.toARGB32()),
                 child: Container(
                   width: 40,
                   height: 40,
@@ -229,7 +248,10 @@ class _AccentColorRow extends ConsumerWidget {
                           )
                         : null,
                     boxShadow: const [
-                      BoxShadow(color: Colors.black26, blurRadius: 4, offset: Offset(0, 2)),
+                      BoxShadow(
+                          color: Colors.black26,
+                          blurRadius: 4,
+                          offset: Offset(0, 2)),
                     ],
                   ),
                   child: isSelected
@@ -245,7 +267,6 @@ class _AccentColorRow extends ConsumerWidget {
   }
 }
 
-
 /// Spotify-style crossfade slider 0..12 seconds.
 class _CrossfadeTile extends StatefulWidget {
   @override
@@ -260,10 +281,10 @@ class _CrossfadeTileState extends State<_CrossfadeTile> {
     super.initState();
     final box = Hive.box('settings');
     // Match the audio-handler default: 5 s if the user has never
-    // touched the slider (the box has no entry yet).
-    _seconds = box.containsKey('crossfadeSeconds')
-        ? (box.get('crossfadeSeconds') as int).clamp(0, 12)
-        : 5;
+    // touched the slider (the box has no entry yet). Read defensively —
+    // a non-int stored value would otherwise throw on the cast.
+    final raw = box.get('crossfadeSeconds');
+    _seconds = raw is int ? raw.clamp(0, 12) : 5;
   }
 
   @override

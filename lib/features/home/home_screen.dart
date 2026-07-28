@@ -5,7 +5,9 @@ import 'package:hive_flutter/hive_flutter.dart';
 import '../../core/providers.dart';
 import '../../data/models/track.dart';
 import '../../widgets/eq_indicator.dart';
+import '../../widgets/liked_songs_tile.dart';
 import '../../widgets/track_actions_sheet.dart';
+import '../../widgets/pressable.dart';
 import '../../widgets/track_artwork.dart';
 import '../../widgets/track_tile.dart';
 import '../artist/artist_screen.dart';
@@ -50,12 +52,20 @@ class HomeScreen extends ConsumerWidget {
           slivers: [
             const SliverToBoxAdapter(child: _Greeting()),
 
+            // Quick-access grid — Spotify opens with a 2-column strip of
+            // shortcuts (Liked Songs + most-recent tracks) for one-tap
+            // resume. Snapshotted like Recently played so it doesn't
+            // reshuffle under the finger.
+            SliverToBoxAdapter(
+              child: _QuickAccessGrid(currentTrackId: currentTrack?.id),
+            ),
+
             // Recently played — snapshotted once per session so tapping
             // a card doesn't reorder the row under your finger (that
             // live-reshuffle was the confusing "clicked X, Y jumps"
             // behaviour). Refreshes on pull-to-refresh.
             SliverToBoxAdapter(
-              child: _RecentlyPlayed(currentTrackId: currentTrack?.id, ref: ref),
+              child: _RecentlyPlayed(currentTrackId: currentTrack?.id),
             ),
 
             // Browse / mood tiles
@@ -83,7 +93,6 @@ class HomeScreen extends ConsumerWidget {
                         subtitle: 'Based on what you played recently',
                         tracks: tracks,
                         currentTrackId: currentTrack?.id,
-                        ref: ref,
                         size: _CarouselSize.large,
                       );
                     },
@@ -103,7 +112,6 @@ class HomeScreen extends ConsumerWidget {
                     title: 'Your favorites',
                     tracks: favs,
                     currentTrackId: currentTrack?.id,
-                    ref: ref,
                   );
                 },
               ),
@@ -216,7 +224,6 @@ class _CategoryFeed extends ConsumerWidget {
           title: feed.title,
           tracks: tracks,
           currentTrackId: currentTrackId,
-          ref: ref,
         );
       },
     );
@@ -306,8 +313,7 @@ class _Greeting extends ConsumerWidget {
 /// only when the pull-to-refresh nonce changes.
 class _RecentlyPlayed extends ConsumerStatefulWidget {
   final String? currentTrackId;
-  final WidgetRef ref;
-  const _RecentlyPlayed({required this.currentTrackId, required this.ref});
+  const _RecentlyPlayed({required this.currentTrackId});
 
   @override
   ConsumerState<_RecentlyPlayed> createState() => _RecentlyPlayedState();
@@ -335,7 +341,107 @@ class _RecentlyPlayedState extends ConsumerState<_RecentlyPlayed> {
       title: 'Recently played',
       tracks: _snapshot,
       currentTrackId: widget.currentTrackId,
-      ref: widget.ref,
+    );
+  }
+}
+
+/// Spotify's home quick-access grid: a 2-column block of shortcut
+/// tiles right under the greeting. The first tile is always the
+/// purple-gradient "Liked Songs" shortcut; the rest are the most
+/// recently played tracks so you can resume in one tap. The recents are
+/// snapshotted on first build (and on pull-to-refresh) so tapping a tile
+/// — which records a play and would reorder history — doesn't reshuffle
+/// the grid under your finger.
+class _QuickAccessGrid extends ConsumerStatefulWidget {
+  final String? currentTrackId;
+  const _QuickAccessGrid({required this.currentTrackId});
+
+  @override
+  ConsumerState<_QuickAccessGrid> createState() => _QuickAccessGridState();
+}
+
+class _QuickAccessGridState extends ConsumerState<_QuickAccessGrid> {
+  late List<Track> _recents;
+
+  @override
+  void initState() {
+    super.initState();
+    // 5 recents + the Liked Songs tile = 6 cells (a tidy 3-row grid).
+    _recents = ref.read(libraryProvider).history.take(5).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen(recentsNonceProvider, (_, __) {
+      setState(() {
+        _recents = ref.read(libraryProvider).history.take(5).toList();
+      });
+    });
+
+    final tiles = <Widget>[
+      const LikedSongsTile(),
+      for (final t in _recents)
+        _QuickTile(track: t, isCurrent: widget.currentTrackId == t.id),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: GridView.count(
+        crossAxisCount: 2,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        // 56px tall tiles, wide aspect like Spotify's grid.
+        childAspectRatio: 168 / 56,
+        children: tiles,
+      ),
+    );
+  }
+}
+
+/// One recent-track shortcut in the quick-access grid: small square
+/// artwork + title, tinted when it's the current track.
+class _QuickTile extends ConsumerWidget {
+  final Track track;
+  final bool isCurrent;
+  const _QuickTile({required this.track, required this.isCurrent});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scheme = Theme.of(context).colorScheme;
+    return Pressable(
+      onTap: () {
+        ref.read(audioHandlerProvider).playWithAutoplay(track);
+        ref.read(libraryProvider).recordPlay(track);
+      },
+      onLongPress: () => TrackActionsSheet.show(context, track),
+      child: Container(
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Row(
+          children: [
+            TrackArtwork(url: track.thumbnailUrl, width: 56, height: 56),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                track.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 12.5,
+                  color: isCurrent ? scheme.primary : null,
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -379,7 +485,7 @@ class _ArtistAvatar extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final imageAsync = ref.watch(artistImageProvider(name));
     final url = imageAsync.valueOrNull;
-    return GestureDetector(
+    return Pressable(
       onTap: () => Navigator.of(context).push(MaterialPageRoute(
         builder: (_) => ArtistScreen(artistName: name, seedThumbnail: url),
       )),
@@ -466,14 +572,12 @@ class _Carousel extends StatelessWidget {
   final String? subtitle;
   final List<Track> tracks;
   final String? currentTrackId;
-  final WidgetRef ref;
   final _CarouselSize size;
   const _Carousel({
     required this.title,
     this.subtitle,
     required this.tracks,
     required this.currentTrackId,
-    required this.ref,
     this.size = _CarouselSize.regular,
   });
 
@@ -497,7 +601,6 @@ class _Carousel extends StatelessWidget {
               return _CarouselCard(
                 track: t,
                 isCurrent: isCurrent,
-                ref: ref,
                 size: cardSize,
               );
             },
@@ -508,22 +611,20 @@ class _Carousel extends StatelessWidget {
   }
 }
 
-class _CarouselCard extends StatelessWidget {
+class _CarouselCard extends ConsumerWidget {
   final Track track;
   final bool isCurrent;
-  final WidgetRef ref;
   final double size;
   const _CarouselCard({
     required this.track,
     required this.isCurrent,
-    required this.ref,
     required this.size,
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final scheme = Theme.of(context).colorScheme;
-    return GestureDetector(
+    return Pressable(
       onTap: () {
         ref.read(audioHandlerProvider).playWithAutoplay(track);
         ref.read(libraryProvider).recordPlay(track);

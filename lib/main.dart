@@ -15,6 +15,7 @@ import 'services/audio_handler.dart';
 import 'services/deep_link_service.dart';
 
 late MelodyAudioHandler audioHandler;
+late final DeepLinkService deepLinkService;
 
 Future<void> main() async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
@@ -46,10 +47,11 @@ Future<void> main() async {
       androidNotificationIcon: 'mipmap/ic_launcher',
     ),
   );
+  await audioHandler.ready;
 
-  // Listen for incoming YouTube / mewsify:// links so tapping a shared
-  // link from elsewhere opens the right track in the app.
-  unawaited(DeepLinkService(audioHandler, YouTubeSource()).start());
+  // Keep ownership of the listener for the lifetime of the process.
+  deepLinkService = DeepLinkService(audioHandler, YouTubeSource());
+  unawaited(deepLinkService.start());
 
   runApp(const ProviderScope(child: MelodyApp()));
 }

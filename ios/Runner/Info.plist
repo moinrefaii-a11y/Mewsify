@@ -41,13 +41,6 @@
 			<string>audio</string>
 			<string>fetch</string>
 		</array>
-		<!-- Allow HTTP image / stream loads. YouTube uses HTTPS, but cache
-         redirects sometimes downgrade. -->
-		<key>NSAppTransportSecurity</key>
-		<dict>
-			<key>NSAllowsArbitraryLoads</key>
-			<true/>
-		</dict>
 		<key>CADisableMinimumFrameDurationOnPhone</key>
 		<true/>
 		<key>UIApplicationSupportsIndirectInputEvents</key>

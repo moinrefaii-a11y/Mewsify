@@ -21,12 +21,14 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder(
-      valueListenable: Hive.box<Playlist>('playlists').listenable(keys: [widget.playlistId]),
+      valueListenable:
+          Hive.box<Playlist>('playlists').listenable(keys: [widget.playlistId]),
       builder: (_, __, ___) {
         final library = ref.read(libraryProvider);
         final playlist = library.getPlaylist(widget.playlistId);
         if (playlist == null) {
-          return const Scaffold(body: Center(child: Text('Playlist not found')));
+          return const Scaffold(
+              body: Center(child: Text('Playlist not found')));
         }
         final scheme = Theme.of(context).colorScheme;
         return Scaffold(
@@ -50,7 +52,8 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
                     playlist.name,
                     style: const TextStyle(fontWeight: FontWeight.w800),
                   ),
-                  titlePadding: const EdgeInsetsDirectional.only(start: 56, bottom: 16, end: 16),
+                  titlePadding: const EdgeInsetsDirectional.only(
+                      start: 56, bottom: 16, end: 16),
                   background: _PlaylistHeader(playlist: playlist),
                 ),
               ),
@@ -73,8 +76,11 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
                         onPressed: playlist.tracks.isEmpty
                             ? null
                             : () {
-                                final shuffled = [...playlist.tracks]..shuffle();
-                                ref.read(audioHandlerProvider).setQueue(shuffled);
+                                final shuffled = [...playlist.tracks]
+                                  ..shuffle();
+                                ref
+                                    .read(audioHandlerProvider)
+                                    .setQueue(shuffled);
                               },
                       ),
                       const SizedBox(width: 8),
@@ -83,7 +89,9 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
                         label: const Text('Play'),
                         onPressed: playlist.tracks.isEmpty
                             ? null
-                            : () => ref.read(audioHandlerProvider).setQueue(playlist.tracks),
+                            : () => ref
+                                .read(audioHandlerProvider)
+                                .setQueue(playlist.tracks),
                         style: FilledButton.styleFrom(
                           minimumSize: const Size(0, 36),
                           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -108,13 +116,17 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
               else
                 SliverReorderableList(
                   itemCount: playlist.tracks.length,
-                  onReorder: (oldIdx, newIdx) {
+                  onReorderItem: (oldIdx, newIdx) {
                     library.reorderPlaylistTracks(playlist.id, oldIdx, newIdx);
                   },
                   itemBuilder: (context, i) {
                     final t = playlist.tracks[i];
                     return Dismissible(
-                      key: ValueKey('${playlist.id}-${t.id}-$i'),
+                      // Stable per-track key (playlist dedupes by id, so
+                      // t.id is unique within it). Embedding the list index
+                      // would shift keys on reorder/removal and mis-animate
+                      // the wrong row.
+                      key: ValueKey('${playlist.id}-${t.id}'),
                       background: Container(
                         color: scheme.error.withValues(alpha: 0.6),
                         alignment: Alignment.centerRight,
@@ -177,7 +189,9 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
           decoration: const InputDecoration(hintText: 'Playlist name'),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
           FilledButton(
             onPressed: () => Navigator.pop(context, controller.text),
             child: const Text('Save'),
@@ -195,9 +209,12 @@ class _PlaylistScreenState extends ConsumerState<PlaylistScreen> {
       context: context,
       builder: (_) => AlertDialog(
         title: Text('Delete "${playlist.name}"?'),
-        content: const Text('The playlist will be removed but the tracks stay in your library.'),
+        content: const Text(
+            'The playlist will be removed but the tracks stay in your library.'),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
           FilledButton(
             style: FilledButton.styleFrom(
               backgroundColor: Theme.of(context).colorScheme.error,
@@ -248,7 +265,10 @@ class _PlaylistHeader extends StatelessWidget {
                       height: 120,
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
-                          colors: [scheme.primary, Color.lerp(scheme.primary, Colors.tealAccent, 0.5)!],
+                          colors: [
+                            scheme.primary,
+                            Color.lerp(scheme.primary, Colors.tealAccent, 0.5)!
+                          ],
                         ),
                       ),
                       child: const Icon(Icons.queue_music_rounded,

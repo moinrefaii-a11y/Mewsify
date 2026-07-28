@@ -2,7 +2,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
 
-/// Thin wrapper around the `melody/pip` method channel exposed by
+/// Thin wrapper around the `mewsify/pip` method channel exposed by
 /// MainActivity.kt. Lets Flutter tell the host activity:
 ///   - "video mode is on" → auto-enter PiP when user presses Home
 ///   - "give me PiP right now"
@@ -10,7 +10,7 @@ class PipService {
   PipService._();
   static final PipService instance = PipService._();
 
-  static const _channel = MethodChannel('melody/pip');
+  static const _channel = MethodChannel('mewsify/pip');
 
   bool _videoMode = false;
 

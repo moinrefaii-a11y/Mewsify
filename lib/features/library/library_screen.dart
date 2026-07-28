@@ -1,11 +1,12 @@
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
 import '../../core/providers.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/track.dart';
+import '../../widgets/liked_songs_tile.dart';
 import '../../widgets/track_actions_sheet.dart';
 import '../../widgets/track_artwork.dart';
 import '../../widgets/track_tile.dart';
@@ -57,16 +58,22 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
                     padding: const EdgeInsets.symmetric(horizontal: 12),
                   ),
                   onPressed: () async {
+                    HapticFeedback.mediumImpact();
                     await ref.read(audioHandlerProvider).smartShuffle();
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Started a smart shuffle mix')),
+                        const SnackBar(
+                            content: Text('Started a smart shuffle mix')),
                       );
                     }
                   },
                 ),
               ],
             ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: LikedSongsTile(),
           ),
           TabBar(
             controller: _tabs,
@@ -112,7 +119,10 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
             emptyMessage,
             textAlign: TextAlign.center,
             style: TextStyle(
-              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5),
+              color: Theme.of(context)
+                  .colorScheme
+                  .onSurface
+                  .withValues(alpha: 0.5),
             ),
           ),
         ),
@@ -168,7 +178,10 @@ class _PlaylistsTab extends ConsumerWidget {
                           'No playlists yet. Create one and start adding songs by long-pressing any track.',
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5),
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.5),
                           ),
                         ),
                       ),
@@ -192,7 +205,8 @@ class _PlaylistsTab extends ConsumerWidget {
                                     color: Theme.of(context)
                                         .colorScheme
                                         .surfaceContainerHighest,
-                                    child: const Icon(Icons.queue_music_rounded),
+                                    child:
+                                        const Icon(Icons.queue_music_rounded),
                                   ),
                           ),
                           title: Text(

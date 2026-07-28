@@ -1,5 +1,6 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:share_plus/share_plus.dart';
@@ -128,6 +129,7 @@ class TrackActionsSheet extends ConsumerWidget {
             ),
             title: Text(isFav ? 'Remove from favorites' : 'Add to favorites'),
             onTap: () async {
+              HapticFeedback.mediumImpact();
               await library.toggleFavorite(track);
               if (context.mounted) Navigator.pop(context);
             },

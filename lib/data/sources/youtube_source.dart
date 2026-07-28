@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+import '../../core/async_cache.dart';
 import '../models/track.dart';
 import 'piped_source.dart';
 
@@ -43,6 +44,24 @@ class YouTubeSource {
   final Map<String, _CachedUrl> _audioUrlCache = {};
   final Map<String, _CachedUrl> _videoUrlCache = {};
   static const _cacheTtl = Duration(minutes: 5);
+
+  /// In-flight audio resolutions keyed by videoId, so a `prewarmAudioUrl`
+  /// and a concurrent `resolveAudioUrl` for the same track share one
+  /// network round-trip instead of racing to fill the cache twice.
+  final Map<String, Future<String>> _audioInFlight = {};
+
+  /// Resolved stream manifests keyed by videoId, plus in-flight dedup.
+  ///
+  /// Every resolve path (`resolveAudioUrl`, `resolveVideoOnlyUrl`,
+  /// `resolveVideoStreams`, `resolveLowBitrateAudioUrl`) funnels through
+  /// [_resolveStreams]. Without sharing, opening a track in *video mode*
+  /// walks the 6-client fallback chain TWICE — once for the audio master
+  /// and once for the video slave — so a couple of slow/failing clients
+  /// could stall playback for many seconds ("stuck, then plays after a
+  /// delay"). Caching the manifest and deduping concurrent resolutions
+  /// means the second consumer reuses the first's work instantly.
+  final AsyncCache<String, StreamManifest> _manifestCache =
+      AsyncCache(ttl: _cacheTtl);
 
   /// Search for tracks. Routes through our InnerTube client first;
   /// falls back to youtube_explode_dart only if YouTube Music returns
@@ -104,8 +123,12 @@ class YouTubeSource {
     if (raw is int) return Duration(seconds: raw);
     if (raw is String) {
       final parts = raw.split(':').map(int.tryParse).whereType<int>().toList();
-      if (parts.length == 2) return Duration(minutes: parts[0], seconds: parts[1]);
-      if (parts.length == 3) return Duration(hours: parts[0], minutes: parts[1], seconds: parts[2]);
+      if (parts.length == 2) {
+        return Duration(minutes: parts[0], seconds: parts[1]);
+      }
+      if (parts.length == 3) {
+        return Duration(hours: parts[0], minutes: parts[1], seconds: parts[2]);
+      }
     }
     return Duration.zero;
   }
@@ -125,12 +148,35 @@ class YouTubeSource {
     if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
       return cached.url;
     }
-    final result = await _resolveStreams(videoId);
-    final audio = result.audioOnly.withHighestBitrate();
-    final url = audio.url.toString();
-    _audioUrlCache[videoId] =
-        _CachedUrl(url: url, expiresAt: DateTime.now().add(_cacheTtl));
-    return url;
+    // De-dup concurrent resolutions for the same track.
+    final inFlight = _audioInFlight[videoId];
+    if (inFlight != null) return inFlight;
+
+    final future = () async {
+      final result = await _resolveStreams(videoId);
+      // `_resolveStreams` only guarantees audio-OR-muxed streams. If a
+      // client returned muxed-only, `audioOnly` is empty and
+      // `withHighestBitrate()` would throw on an empty list — fall back to
+      // the best muxed stream instead.
+      final String url;
+      if (result.audioOnly.isNotEmpty) {
+        url = result.audioOnly.withHighestBitrate().url.toString();
+      } else if (result.muxed.isNotEmpty) {
+        url = result.muxed.withHighestBitrate().url.toString();
+      } else {
+        throw Exception('No playable audio stream for $videoId');
+      }
+      _audioUrlCache[videoId] =
+          _CachedUrl(url: url, expiresAt: DateTime.now().add(_cacheTtl));
+      return url;
+    }();
+
+    _audioInFlight[videoId] = future;
+    try {
+      return await future;
+    } finally {
+      _audioInFlight.remove(videoId);
+    }
   }
 
   /// Resolve a fresh **video-only** stream URL (ad-free — YouTube's
@@ -174,8 +220,7 @@ class YouTubeSource {
 
     // Sort tallest → shortest so we can walk down to the preferred height.
     pool.sort((a, b) =>
-        _heightForQuality(b.videoQuality) -
-        _heightForQuality(a.videoQuality));
+        _heightForQuality(b.videoQuality) - _heightForQuality(a.videoQuality));
 
     // Pick the tallest stream ≤ preferredHeight; if none exist, use the
     // shortest available (which will always be ≤ preferredHeight).
@@ -219,7 +264,8 @@ class YouTubeSource {
   Future<String> resolveLowBitrateAudioUrl(String videoId) async {
     final manifest = await _resolveStreams(videoId);
     final audios = manifest.audioOnly.toList()
-      ..sort((a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
+      ..sort(
+          (a, b) => a.bitrate.bitsPerSecond.compareTo(b.bitrate.bitsPerSecond));
     if (audios.isEmpty) {
       throw Exception('No audio-only stream for $videoId');
     }
@@ -261,13 +307,18 @@ class YouTubeSource {
     return options;
   }
 
-  Future<StreamManifest> _resolveStreams(String videoId) async {
+  // Share a single in-flight resolution across concurrent callers (e.g.
+  // video mode's audio + video requests) so the client-fallback walk only
+  // happens once per track, and reuse a fresh manifest across retries.
+  Future<StreamManifest> _resolveStreams(String videoId) =>
+      _manifestCache.get(videoId, () => _resolveStreamsUncached(videoId));
+
+  Future<StreamManifest> _resolveStreamsUncached(String videoId) async {
     Object? lastError;
     for (final client in _clientFallbacks) {
       try {
-        final manifest = await _yt.videos.streamsClient
-            .getManifest(videoId, ytClients: [client])
-            .timeout(const Duration(seconds: 8));
+        final manifest = await _yt.videos.streamsClient.getManifest(videoId,
+            ytClients: [client]).timeout(const Duration(seconds: 6));
         if (manifest.audioOnly.isEmpty && manifest.muxed.isEmpty) continue;
         debugPrint('[YouTubeSource] manifest via $client');
         return manifest;
@@ -318,15 +369,30 @@ class YouTubeSource {
   }
 
   Future<List<Track>> playlistTracks(String playlistId) async {
-    final videos = await _yt.playlists.getVideos(playlistId).toList();
-    return videos.map(_videoToTrack).toList();
+    try {
+      final videos = await _yt.playlists.getVideos(playlistId).toList();
+      return videos.map(_videoToTrack).toList();
+    } catch (e) {
+      debugPrint('[YouTubeSource] playlistTracks failed: $e');
+      return const [];
+    }
   }
 
   Future<List<Track>> related(String videoId, {int limit = 20}) async {
-    final video = await _yt.videos.get(videoId);
-    final related = await _yt.videos.getRelatedVideos(video);
-    if (related == null) return [];
-    return related.take(limit).map(_videoToTrack).toList();
+    // Best-effort: the raw explode path can throw on the same PO-token
+    // failures the rest of the resolver is built to survive. Callers
+    // ("infinite radio", Smart Shuffle, Fans-also-like) already treat an
+    // empty list as "no suggestions", so degrade to that instead of
+    // throwing an unhandled error up the queue pipeline.
+    try {
+      final video = await _yt.videos.get(videoId);
+      final related = await _yt.videos.getRelatedVideos(video);
+      if (related == null) return const [];
+      return related.take(limit).map(_videoToTrack).toList();
+    } catch (e) {
+      debugPrint('[YouTubeSource] related failed: $e');
+      return const [];
+    }
   }
 
   /// Real YouTube channel uploads — matches what you see on the
@@ -373,57 +439,6 @@ class YouTubeSource {
       debugPrint('[YouTubeSource] channelInfo failed: $e');
       return null;
     }
-  }
-
-  Track _videoToChannelTrack(Video v) {
-    return Track(
-      id: 'yt:${v.id.value}',
-      title: v.title,
-      artist: v.author,
-      // Reused as a subtitle line so channel results feel like YouTube
-      // (upload date + view count).
-      album: _formatUploadSubtitle(v),
-      thumbnailUrl: 'https://i.ytimg.com/vi/${v.id.value}/hq720.jpg',
-      duration: v.duration ?? Duration.zero,
-      sourceVideoId: v.id.value,
-      addedAt: DateTime.now(),
-    );
-  }
-
-  String _formatUploadSubtitle(Video v) {
-    final parts = <String>[];
-    if (v.uploadDate != null) {
-      parts.add(_ago(v.uploadDate!));
-    } else if (v.publishDate != null) {
-      parts.add(_ago(v.publishDate!));
-    }
-    parts.add('${_compact(v.engagement.viewCount)} views');
-    return parts.join(' · ');
-  }
-
-  /// "3 days ago", "2 months ago", "1 year ago"
-  String _ago(DateTime d) {
-    final diff = DateTime.now().difference(d);
-    if (diff.inDays > 365) {
-      final y = diff.inDays ~/ 365;
-      return '$y year${y == 1 ? '' : 's'} ago';
-    }
-    if (diff.inDays > 30) {
-      final m = diff.inDays ~/ 30;
-      return '$m month${m == 1 ? '' : 's'} ago';
-    }
-    if (diff.inDays > 0) return '${diff.inDays} day${diff.inDays == 1 ? '' : 's'} ago';
-    if (diff.inHours > 0) return '${diff.inHours} hour${diff.inHours == 1 ? '' : 's'} ago';
-    if (diff.inMinutes > 0) return '${diff.inMinutes} min ago';
-    return 'just now';
-  }
-
-  /// "1.2M", "3.4K", "999"
-  String _compact(int n) {
-    if (n >= 1000000000) return '${(n / 1000000000).toStringAsFixed(1)}B';
-    if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1)}M';
-    if (n >= 1000) return '${(n / 1000).toStringAsFixed(1)}K';
-    return '$n';
   }
 
   Track _videoToTrack(Video v) {

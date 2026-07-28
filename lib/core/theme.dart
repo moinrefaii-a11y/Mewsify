@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 /// All app theming. Themes are constructed at runtime so the user can
@@ -29,6 +30,26 @@ class MelodyTheme {
       colorScheme: scheme,
       useMaterial3: true,
       scaffoldBackgroundColor: isDark ? const Color(0xFF0F0F10) : scheme.surface,
+      // Modern, softer ripple on every tap surface.
+      splashFactory: InkSparkle.splashFactory,
+      // Smooth, consistent screen transitions on both platforms (the
+      // zoom/fade builder feels lighter than the default slide push).
+      pageTransitionsTheme: const PageTransitionsTheme(
+        builders: {
+          TargetPlatform.android: ZoomPageTransitionsBuilder(),
+          TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+        },
+      ),
+      // Rounded, consistent bottom sheets across the whole app (queue,
+      // track actions, sleep timer, crossfade…) with a drag handle.
+      bottomSheetTheme: BottomSheetThemeData(
+        showDragHandle: true,
+        backgroundColor: isDark ? const Color(0xFF18181B) : scheme.surface,
+        surfaceTintColor: Colors.transparent,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
         scrolledUnderElevation: 0,

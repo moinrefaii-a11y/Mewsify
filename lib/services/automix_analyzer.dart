@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:hive/hive.dart';
@@ -192,7 +191,7 @@ class AutoMixAnalyzer {
 
     // Autocorrelation over lags for 60-180 BPM.
     // lag (in envelope samples) = pps * 60 / bpm
-    final minBpm = 60.0, maxBpm = 180.0;
+    const minBpm = 60.0, maxBpm = 180.0;
     final minLag = (pps * 60 / maxBpm).floor().clamp(1, n - 1);
     final maxLag = (pps * 60 / minBpm).ceil().clamp(1, n - 1);
     double bestCorr = 0;

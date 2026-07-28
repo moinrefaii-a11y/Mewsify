@@ -11,8 +11,8 @@ class LibraryRepository {
 
   // --- Favorites --------------------------------------------------------
 
-  List<Track> get favorites =>
-      _favorites.values.toList()..sort((a, b) => b.addedAt.compareTo(a.addedAt));
+  List<Track> get favorites => _favorites.values.toList()
+    ..sort((a, b) => b.addedAt.compareTo(a.addedAt));
 
   bool isFavorite(String id) => _favorites.containsKey(id);
 
@@ -84,11 +84,18 @@ class LibraryRepository {
     await pl.save();
   }
 
-  Future<void> reorderPlaylistTracks(String id, int oldIndex, int newIndex) async {
+  Future<void> reorderPlaylistTracks(
+      String id, int oldIndex, int newIndex) async {
     final pl = _playlists.get(id);
     if (pl == null) return;
     final tracks = [...pl.tracks];
+    if (oldIndex < 0 || oldIndex >= tracks.length) return;
+    // Flutter's reorderable-list callbacks report `newIndex` as if the
+    // dragged item were still present in the list. Once we remove it,
+    // any destination past the original slot shifts down by one — without
+    // this adjustment a downward drag lands one slot short.
     if (newIndex > oldIndex) newIndex -= 1;
+    newIndex = newIndex.clamp(0, tracks.length - 1);
     final t = tracks.removeAt(oldIndex);
     tracks.insert(newIndex, t);
     pl.tracks = tracks;

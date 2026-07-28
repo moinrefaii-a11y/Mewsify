@@ -127,18 +127,7 @@ class PipedSource {
       // Backfill artist from the channelMetadataRenderer title.
       if (channelTitle.isNotEmpty) {
         tracks = tracks
-            .map((t) => t.artist.isEmpty
-                ? Track(
-                    id: t.id,
-                    title: t.title,
-                    artist: channelTitle,
-                    album: t.album,
-                    thumbnailUrl: t.thumbnailUrl,
-                    duration: t.duration,
-                    sourceVideoId: t.sourceVideoId,
-                    addedAt: t.addedAt,
-                  )
-                : t)
+            .map((t) => t.artist.isEmpty ? t.copyWith(artist: channelTitle) : t)
             .toList();
       }
       debugPrint('[YT] channelUploads parsed ${tracks.length} videos');

@@ -89,12 +89,10 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                     const _SectionLabel('Next in queue'),
                     SliverReorderableList(
                       itemCount: upNext.length,
-                      onReorder: (oldI, newI) async {
-                        // Map local indices back to absolute queue indices.
+                      onReorderItem: (oldI, newI) async {
+                        // onReorderItem reports the final insertion index.
                         final from = upNext[oldI];
-                        var toLocal = newI;
-                        if (newI > oldI) toLocal -= 1;
-                        final to = upNext[toLocal];
+                        final to = upNext[newI];
                         await handler.moveQueueItem(from, to);
                         setState(() {});
                       },
@@ -127,8 +125,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                           child: Text(
                             'Nothing up next yet',
                             style: TextStyle(
-                              color:
-                                  scheme.onSurface.withValues(alpha: 0.5),
+                              color: scheme.onSurface.withValues(alpha: 0.5),
                             ),
                           ),
                         ),
@@ -160,7 +157,8 @@ class _SectionLabel extends StatelessWidget {
             fontSize: 11,
             fontWeight: FontWeight.w800,
             letterSpacing: 1.4,
-            color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+            color:
+                Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
           ),
         ),
       ),

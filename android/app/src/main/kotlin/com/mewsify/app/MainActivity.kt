@@ -1,4 +1,4 @@
-package com.example.melody
+package com.mewsify.app
 
 import android.app.PictureInPictureParams
 import android.os.Build
@@ -8,11 +8,11 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 // audio_service requires the host Activity to extend AudioServiceActivity.
-// On top of that we expose a `melody/pip` method channel so Flutter can
+// On top of that we expose a `mewsify/pip` method channel so Flutter can
 // request `enterPictureInPictureMode()` when the user backgrounds the
 // app while video mode is on.
 class MainActivity : AudioServiceActivity() {
-    private val pipChannel = "melody/pip"
+    private val pipChannel = "mewsify/pip"
     private var pipEnabledFromFlutter = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
