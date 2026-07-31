@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
@@ -36,7 +35,7 @@ class _FlowingGradientState extends State<FlowingGradient>
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
     // Long, non-looping-feeling cycle so it never looks like it "resets".
-    duration: const Duration(seconds: 24),
+    duration: const Duration(seconds: 40),
   )..repeat();
 
   @override
@@ -61,34 +60,36 @@ class _FlowingGradientState extends State<FlowingGradient>
 
     final p = widget.palette.primary;
     final s = widget.palette.secondary;
+    // Three blobs (down from four): fewer full-screen blend passes per
+    // frame, still enough color variety to read as a rich mesh.
     return [
       enrich(p, 0),
       enrich(s, 0),
       enrich(p, 38),
-      enrich(s, -38),
     ];
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = _colors();
+    // NOTE: deliberately NO ImageFiltered blur here. A full-screen
+    // Gaussian blur re-run on every animation frame saturates the GPU and
+    // makes the whole app (mini player, transitions, scrolling) stutter.
+    // The blobs already fade to transparent at their edges via the radial
+    // gradient, so they melt together smoothly with zero blur cost.
     return RepaintBoundary(
-      child: ImageFiltered(
-        // A single soft blur melts the blobs together into a smooth mesh.
-        imageFilter: ui.ImageFilter.blur(sigmaX: 60, sigmaY: 60),
-        child: AnimatedBuilder(
-          animation: _ctrl,
-          builder: (context, _) {
-            return CustomPaint(
-              size: Size.infinite,
-              painter: _FlowPainter(
-                t: _ctrl.value,
-                colors: colors,
-                base: widget.base,
-              ),
-            );
-          },
-        ),
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (context, _) {
+          return CustomPaint(
+            size: Size.infinite,
+            painter: _FlowPainter(
+              t: _ctrl.value,
+              colors: colors,
+              base: widget.base,
+            ),
+          );
+        },
       ),
     );
   }

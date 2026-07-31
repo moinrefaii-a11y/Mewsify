@@ -191,7 +191,8 @@ class ThemeSeedNotifier extends StateNotifier<int> {
 /// PRO: whether the Now Playing screen uses the animated "flowing
 /// gradient" background (soft album-art color blobs drifting across each
 /// other) instead of the static blurred backdrop. Persisted in Hive;
-/// defaults on so the premium look is the first thing users see.
+/// defaults OFF — it's an opt-in premium effect, so the static backdrop
+/// (cheaper) stays the default for everyone.
 final flowingGradientProvider =
     StateNotifierProvider<FlowingGradientNotifier, bool>(
   (ref) => FlowingGradientNotifier(),
@@ -200,7 +201,7 @@ final flowingGradientProvider =
 class FlowingGradientNotifier extends StateNotifier<bool> {
   FlowingGradientNotifier()
       : super(Hive.box('settings')
-            .get('flowingGradient', defaultValue: true) as bool);
+            .get('flowingGradient', defaultValue: false) as bool);
 
   Future<void> set(bool enabled) async {
     state = enabled;

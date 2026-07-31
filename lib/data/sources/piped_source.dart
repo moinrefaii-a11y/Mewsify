@@ -188,7 +188,7 @@ class PipedSource {
       var token = _extractContinuation(data);
       var pages = 0;
       final seen = tracks.map((t) => t.sourceVideoId).toSet();
-      while (tracks.length < limit && token != null && pages < 6) {
+      while (tracks.length < limit && token != null && pages < 2) {
         pages++;
         final more = await _http
             .post(Uri.parse(_ytSearchUrl),
@@ -499,7 +499,7 @@ class PipedSource {
       var token = _extractContinuation(data);
       var pages = 0;
       final seen = tracks.map((t) => t.sourceVideoId).toSet();
-      while (tracks.length < limit && token != null && pages < 6) {
+      while (tracks.length < limit && token != null && pages < 2) {
         pages++;
         final more = await _http
             .post(Uri.parse(_ytMusicSearchUrl),
