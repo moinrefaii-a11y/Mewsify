@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -35,7 +36,7 @@ class _FlowingGradientState extends State<FlowingGradient>
     with SingleTickerProviderStateMixin {
   ui.FragmentShader? _shader;
   late final Ticker _ticker;
-  double _seconds = 0.0;
+  final ValueNotifier<double> _seconds = ValueNotifier<double>(0);
 
   // Process-wide cache so re-opening the player doesn't reload/recompile
   // the shader program.
@@ -45,7 +46,7 @@ class _FlowingGradientState extends State<FlowingGradient>
   void initState() {
     super.initState();
     _ticker = createTicker((elapsed) {
-      setState(() => _seconds = elapsed.inMilliseconds / 1000.0);
+      _seconds.value = elapsed.inMicroseconds / Duration.microsecondsPerSecond;
     });
     _loadShader();
   }
@@ -67,6 +68,7 @@ class _FlowingGradientState extends State<FlowingGradient>
   @override
   void dispose() {
     _ticker.dispose();
+    _seconds.dispose();
     _shader?.dispose();
     super.dispose();
   }
@@ -82,7 +84,7 @@ class _FlowingGradientState extends State<FlowingGradient>
         size: Size.infinite,
         painter: _ShaderPainter(
           shader: shader,
-          seconds: _seconds,
+          time: _seconds,
           palette: widget.palette,
           base: widget.base,
         ),
@@ -92,22 +94,27 @@ class _FlowingGradientState extends State<FlowingGradient>
 }
 
 class _ShaderPainter extends CustomPainter {
-  final ui.FragmentShader shader;
-  final double seconds;
-  final MelodyPalette palette;
-  final Color base;
-
   _ShaderPainter({
     required this.shader,
-    required this.seconds,
-    required this.palette,
+    required this.time,
+    required MelodyPalette palette,
     required this.base,
-  });
+  })  : c0 = _enrich(palette.primary, 0),
+        c1 = _enrich(palette.secondary, 0),
+        c2 = _enrich(palette.primary, 38),
+        super(repaint: time);
 
-  /// Enrich a palette color: push saturation/lightness so even a mono
-  /// cover yields vivid flow, and hue-shift derivatives for variety.
-  Color _enrich(Color c, double hueShift) {
-    final hsl = HSLColor.fromColor(c);
+  final ui.FragmentShader shader;
+  final ValueListenable<double> time;
+  final Color c0;
+  final Color c1;
+  final Color c2;
+  final Color base;
+  final Paint _paint = Paint();
+
+  /// Enrich a palette color once per palette change rather than once per frame.
+  static Color _enrich(Color color, double hueShift) {
+    final hsl = HSLColor.fromColor(color);
     return hsl
         .withHue((hsl.hue + hueShift) % 360)
         .withSaturation((hsl.saturation * 0.9 + 0.25).clamp(0.0, 1.0))
@@ -117,16 +124,12 @@ class _ShaderPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final c0 = _enrich(palette.primary, 0);
-    final c1 = _enrich(palette.secondary, 0);
-    final c2 = _enrich(palette.primary, 38);
-
     // Uniform order must match the .frag declaration exactly:
     // uSize(2), uTime(1), uColor0(3), uColor1(3), uColor2(3), uBase(3).
     shader
       ..setFloat(0, size.width)
       ..setFloat(1, size.height)
-      ..setFloat(2, seconds)
+      ..setFloat(2, time.value)
       ..setFloat(3, c0.r)
       ..setFloat(4, c0.g)
       ..setFloat(5, c0.b)
@@ -140,12 +143,16 @@ class _ShaderPainter extends CustomPainter {
       ..setFloat(13, base.g)
       ..setFloat(14, base.b);
 
-    canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+    _paint.shader = shader;
+    canvas.drawRect(Offset.zero & size, _paint);
   }
 
   @override
   bool shouldRepaint(_ShaderPainter old) =>
-      old.seconds != seconds ||
-      old.palette != palette ||
+      old.shader != shader ||
+      old.time != time ||
+      old.c0 != c0 ||
+      old.c1 != c1 ||
+      old.c2 != c2 ||
       old.base != base;
 }

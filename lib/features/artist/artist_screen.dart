@@ -1,5 +1,3 @@
-import 'dart:ui' as ui;
-
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,6 +6,7 @@ import '../../core/providers.dart';
 import '../../data/models/track.dart';
 import '../../data/sources/youtube_source.dart';
 import '../../services/palette_service.dart';
+import '../../widgets/mini_player.dart';
 import '../../widgets/track_actions_sheet.dart';
 import '../../widgets/track_tile.dart';
 
@@ -53,6 +52,7 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      bottomNavigationBar: const MiniPlayer(),
       body: FutureBuilder<List<Track>>(
         future: _future,
         builder: (context, snap) {
@@ -133,7 +133,10 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
                       child: Text(
                         'No tracks found for ${widget.artistName}.',
                         style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5),
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurface
+                              .withValues(alpha: 0.5),
                         ),
                       ),
                     ),
@@ -204,14 +207,14 @@ class _ArtistHero extends StatelessWidget {
         final current = (settings?.currentExtent ?? 340) -
             (settings?.minExtent ?? kToolbarHeight);
         // 1.0 = fully expanded, 0.0 = collapsed.
-        final t = deltaExtent <= 0 ? 0.0 : (current / deltaExtent).clamp(0.0, 1.0);
+        final t =
+            deltaExtent <= 0 ? 0.0 : (current / deltaExtent).clamp(0.0, 1.0);
 
         return FlexibleSpaceBar(
           title: Opacity(
             // Title only appears once we're mostly collapsed.
-            opacity: (1 - t).clamp(0.0, 1.0) > 0.6
-                ? ((1 - t) - 0.6) / 0.4
-                : 0.0,
+            opacity:
+                (1 - t).clamp(0.0, 1.0) > 0.6 ? ((1 - t) - 0.6) / 0.4 : 0.0,
             child: Text(
               name,
               maxLines: 1,
@@ -247,20 +250,11 @@ class _ArtistHero extends StatelessWidget {
                       // the header collapses.
                       scale: 1.1 + (1 - t) * 0.15,
                       child: RepaintBoundary(
-                        // Bake the 28-sigma blur into a cached texture once;
-                        // the scroll-driven Transform.scale above then just
-                        // pans/zooms it, instead of re-blurring the header
-                        // every collapse frame.
-                        child: ImageFiltered(
-                          imageFilter:
-                              ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-                          child: CachedNetworkImage(
-                            imageUrl: imageUrl,
-                            fit: BoxFit.cover,
-                            memCacheWidth: 320,
-                            errorWidget: (_, __, ___) =>
-                                const SizedBox.shrink(),
-                          ),
+                        child: CachedNetworkImage(
+                          imageUrl: imageUrl,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 480,
+                          errorWidget: (_, __, ___) => const SizedBox.shrink(),
                         ),
                       ),
                     ),
@@ -392,7 +386,6 @@ class _ActionRow extends StatelessWidget {
   }
 }
 
-
 /// "Fans also like" section. Walks the related videos for the seed
 /// track, dedupes by artist name, and renders a horizontal grid of
 /// circular avatars that open into another ArtistScreen on tap.
@@ -404,7 +397,9 @@ class _SimilarArtistsSection extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SliverToBoxAdapter(
       child: FutureBuilder<List<Track>>(
-        future: ref.read(youtubeSourceProvider).related(seedTrack.sourceVideoId, limit: 30),
+        future: ref
+            .read(youtubeSourceProvider)
+            .related(seedTrack.sourceVideoId, limit: 30),
         builder: (context, snap) {
           if (!snap.hasData) return const SizedBox.shrink();
           final tracks = snap.data!;
@@ -461,7 +456,9 @@ class _SimilarArtistsSection extends ConsumerWidget {
                                 errorBuilder: (_, __, ___) => Container(
                                   width: 90,
                                   height: 90,
-                                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .surfaceContainerHighest,
                                   child: const Icon(Icons.person, size: 40),
                                 ),
                               ),
@@ -472,7 +469,8 @@ class _SimilarArtistsSection extends ConsumerWidget {
                               maxLines: 2,
                               textAlign: TextAlign.center,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              style: const TextStyle(
+                                  fontSize: 12, fontWeight: FontWeight.w600),
                             ),
                           ],
                         ),

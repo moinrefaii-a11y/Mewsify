@@ -72,6 +72,57 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     ref.read(youtubeSourceProvider).prewarmAudioUrl(id);
   }
 
+  Future<void> _setBrowseActive(bool active) async {
+    final controller = _controller;
+    if (controller == null) return;
+    if (!active) {
+      ref.read(browserVideoPositionProvider.notifier).state = 0;
+    }
+    try {
+      await controller.evaluateJavascript(
+        source: 'window.__mewsifySetBrowseActive?.call(null, $active);',
+      );
+    } catch (_) {
+      // Navigation can replace the page while activation is being applied.
+      // onLoadStop reinstalls the bridge for the new document.
+    }
+  }
+
+  Future<void> _resumeBrowserVideo(BrowserResumeRequest request) async {
+    if (!ref.read(browserActiveProvider)) {
+      request.complete(false);
+      return;
+    }
+    final controller = _controller;
+    final currentId =
+        _currentUri == null ? null : _extractVideoId(_currentUri!);
+    if (controller == null || currentId != request.videoId) {
+      request.complete(false);
+      return;
+    }
+
+    try {
+      final result = await controller.callAsyncJavaScript(
+        functionBody: r'''
+          const video = document.querySelector('video');
+          if (!video) return false;
+          try { video.currentTime = seconds; } catch (_) {}
+          try {
+            await video.play();
+            await new Promise(resolve => setTimeout(resolve, 80));
+          } catch (_) {
+            return false;
+          }
+          return !video.paused && !video.ended;
+        ''',
+        arguments: <String, dynamic>{'seconds': request.seconds},
+      );
+      request.complete(result?.value == true);
+    } catch (_) {
+      request.complete(false);
+    }
+  }
+
   Future<void> _playCurrentInApp() async {
     final uri = _currentUri;
     if (uri == null) return;
@@ -94,6 +145,11 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
             onTimeout: () =>
                 throw TimeoutException('Timed out resolving this video'),
           );
+      try {
+        await _controller?.evaluateJavascript(
+          source: "document.querySelector('video')?.pause();",
+        );
+      } catch (_) {}
       await ref.read(audioHandlerProvider).playWithAutoplay(track);
       await ref.read(libraryProvider).recordPlay(track);
       if (mounted) {
@@ -215,51 +271,68 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
           } catch (e) {}
         }
 
-        setInterval(skipTick, 250);
-        setInterval(sweepTick, 1000);
-        skipTick();
-        sweepTick();
+        var timerIds = [];
 
-        // Poll video position every 500 ms and post to Dart so the
-        // shell can seek native audio to the right spot when we hoist.
-        setInterval(function() {
+        function reportPosition() {
           try {
+            if (!window.__mewsifyBrowseActive) return;
             var v = document.querySelector('video');
-            if (v && v.currentTime > 0 && v.duration && !isNaN(v.duration)) {
+            if (v && !v.paused && !v.ended && v.currentTime >= 0 &&
+                v.duration && !isNaN(v.duration)) {
               window.flutter_inappwebview.callHandler(
                 'onBrowseVideoPos',
                 v.currentTime,
-                v.duration
+                v.duration,
+                true,
+                window.location.href
               );
             }
           } catch(e) {}
-        }, 500);
+        }
+
+        function stopTimers(pauseVideo) {
+          for (var i = 0; i < timerIds.length; i++) {
+            try { clearInterval(timerIds[i]); } catch (_) {}
+          }
+          timerIds = [];
+          if (pauseVideo) {
+            try {
+              var v = document.querySelector('video');
+              if (v && !v.paused) v.pause();
+            } catch (_) {}
+          }
+        }
+
+        function startTimers() {
+          if (timerIds.length) return;
+          timerIds.push(setInterval(skipTick, 350));
+          timerIds.push(setInterval(sweepTick, 2000));
+          timerIds.push(setInterval(reportPosition, 400));
+          skipTick();
+          sweepTick();
+          reportPosition();
+        }
+
+        window.__mewsifySetBrowseActive = function(active) {
+          window.__mewsifyBrowseActive = !!active;
+          if (window.__mewsifyBrowseActive) {
+            startTimers();
+          } else {
+            stopTimers(true);
+          }
+        };
       })();
     ''');
+    await _setBrowseActive(ref.read(browserActiveProvider));
   }
 
   @override
   Widget build(BuildContext context) {
-    // Listen for resume-video requests from the shell (on app resume
-    // after a background-hoist). Seek the WebView's <video> to the
-    // requested second and start playing, so the user's browsing
-    // experience picks up exactly where the audio was.
-    ref.listen<double>(browserResumeSecondsProvider, (_, next) async {
-      if (next < 0) return;
-      // Consume the signal so we don't refire on rebuild.
-      ref.read(browserResumeSecondsProvider.notifier).state = -1;
-      final controller = _controller;
-      if (controller == null) return;
-      try {
-        await controller.evaluateJavascript(source: '''
-          (function() {
-            var v = document.querySelector('video');
-            if (!v) return;
-            try { v.currentTime = $next; } catch(e) {}
-            try { v.play(); } catch(e) {}
-          })();
-        ''');
-      } catch (_) {}
+    ref.listen<bool>(browserActiveProvider, (_, active) {
+      unawaited(_setBrowseActive(active));
+    });
+    ref.listen<BrowserResumeRequest?>(browserResumeRequestProvider, (_, next) {
+      if (next != null) unawaited(_resumeBrowserVideo(next));
     });
 
     return SafeArea(
@@ -334,24 +407,33 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 controller.addJavaScriptHandler(
                   handlerName: 'onBrowseVideoPos',
                   callback: (args) {
-                    if (!_isTrustedYouTubeUri(_currentUri)) return null;
-                    if (args.isNotEmpty && args.first is num) {
-                      final pos = (args.first as num).toDouble();
-                      ref.read(browserVideoPositionProvider.notifier).state =
-                          pos;
-                      // The in-browser video is actively playing. Whatever
-                      // was playing in our native music player must yield —
-                      // otherwise the two audio streams stack on top of each
-                      // other. This is also what lets the background-hoist
-                      // warm-up run (it refuses to warm while a different
-                      // track is playing), so backgrounding continues the
-                      // video from here instead of restarting it.
-                      if (pos > 0) {
-                        final handler = ref.read(audioHandlerProvider);
-                        if (handler.rawPlayer.playing) {
-                          handler.pause();
-                        }
-                      }
+                    if (!ref.read(browserActiveProvider) ||
+                        !_isTrustedYouTubeUri(_currentUri) ||
+                        args.length < 4 ||
+                        args[0] is! num ||
+                        args[2] != true ||
+                        args[3] is! String) {
+                      return null;
+                    }
+                    final reportedUri = Uri.tryParse(args[3] as String);
+                    final currentId = _currentUri == null
+                        ? null
+                        : _extractVideoId(_currentUri!);
+                    final reportedId = reportedUri == null
+                        ? null
+                        : _extractVideoId(reportedUri);
+                    if (currentId == null || reportedId != currentId) {
+                      return null;
+                    }
+
+                    final pos = (args[0] as num).toDouble();
+                    ref.read(browserVideoPositionProvider.notifier).state = pos;
+                    // Only a visible, verified, actively playing browser video
+                    // may make native audio yield. Hidden/paused WebViews never
+                    // reach this branch, so Home playback remains untouched.
+                    final handler = ref.read(audioHandlerProvider);
+                    if (handler.rawPlayer.playing) {
+                      unawaited(handler.pause());
                     }
                     return null;
                   },

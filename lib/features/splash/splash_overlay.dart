@@ -6,17 +6,14 @@ import 'package:flutter_native_splash/flutter_native_splash.dart';
 /// Music-themed launch splash: a circular audio visualizer pulses and
 /// rotates around the app logo, like sound radiating from the disc.
 ///
-/// One AnimationController drives everything (2.8 s). The visualizer is
-/// a single CustomPaint inside a RepaintBoundary — ~44 simple bars, so
-/// it stays smooth on real hardware. Background is a static radial
-/// gradient (no per-frame cost) matching the native splash colour so
-/// there's no flash on handoff.
+/// One AnimationController drives everything (1.5 s). The visualizer is
+/// a single CustomPaint inside a RepaintBoundary with a lightweight radial
+/// pulse. The shorter handoff avoids keeping the fully built app composited
+/// behind a decorative animation for several seconds.
 ///
-///   0.00–0.55s  Logo disc springs in; visualizer bars grow from center.
-///   0.30–2.30s  Visualizer pulses + slowly rotates (the "alive" phase).
-///   0.45–0.80s  Wordmark rises + fades in.
-///   0.65–0.95s  Tagline fades in.
-///   2.35–2.80s  Everything dissolves to reveal the app.
+///   0.00–0.45s  Logo disc springs in; visualizer bars grow from center.
+///   0.25–1.15s  Visualizer pulses while the wordmark/tagline appear.
+///   1.15–1.50s  Everything dissolves to reveal the app.
 class SplashOverlay extends StatefulWidget {
   final Widget child;
   const SplashOverlay({super.key, required this.child});
@@ -29,7 +26,7 @@ class _SplashOverlayState extends State<SplashOverlay>
     with SingleTickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 2800),
+    duration: const Duration(milliseconds: 1500),
   );
 
   late final Animation<double> _discScale = TweenSequence<double>([
@@ -115,7 +112,7 @@ class _SplashOverlayState extends State<SplashOverlay>
     if (_done) return widget.child;
     return Stack(
       children: [
-        widget.child,
+        TickerMode(enabled: false, child: widget.child),
         Positioned.fill(
           child: AbsorbPointer(
             child: FadeTransition(
@@ -240,8 +237,8 @@ class _LogoDisc extends StatelessWidget {
         ),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF1DE97C).withValues(alpha: 0.45),
-            blurRadius: 40,
+            color: const Color(0xFF1DE97C).withValues(alpha: 0.38),
+            blurRadius: 24,
             spreadRadius: -4,
           ),
         ],
@@ -253,6 +250,8 @@ class _LogoDisc extends StatelessWidget {
             child: Image.asset(
               'assets/images/app_icon.png',
               fit: BoxFit.cover,
+              cacheWidth: 208,
+              filterQuality: FilterQuality.medium,
               errorBuilder: (_, __, ___) => const Icon(
                 Icons.graphic_eq_rounded,
                 color: Colors.white,
@@ -275,14 +274,17 @@ class _VisualizerPainter extends CustomPainter {
   final double appear; // 0..1 grow-in factor
   _VisualizerPainter({required this.phase, required this.appear});
 
-  static const _barCount = 44;
+  static const _barCount = 32;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (appear <= 0) return;
     final center = size.center(Offset.zero);
     const innerR = 60.0;
-    final rotate = phase * 2 * math.pi * 0.5; // slow half-turn over the loop
+    final rotate = phase * 2 * math.pi * 0.5;
+    final paint = Paint()
+      ..strokeWidth = 3.2
+      ..strokeCap = StrokeCap.round;
 
     for (var i = 0; i < _barCount; i++) {
       final frac = i / _barCount;
@@ -309,10 +311,7 @@ class _VisualizerPainter extends CustomPainter {
       )!
           .withValues(alpha: (0.35 + amp * 0.55) * appear);
 
-      final paint = Paint()
-        ..color = color
-        ..strokeWidth = 3.2
-        ..strokeCap = StrokeCap.round;
+      paint.color = color;
       canvas.drawLine(p1, p2, paint);
     }
   }

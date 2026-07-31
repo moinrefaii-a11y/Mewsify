@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_flutter/hive_flutter.dart';
@@ -292,24 +294,43 @@ final sleepTimerProvider = StreamProvider<Duration?>((ref) {
   return ref.watch(audioHandlerProvider).sleepTimer.stream;
 });
 
+/// Whether Browse is the visible foreground tab. BrowserScreen uses this to
+/// suspend its JavaScript timers and video when hidden so stale WebView events
+/// cannot pause native music or consume frame time.
+final browserActiveProvider = StateProvider<bool>((_) => false);
+
 /// Current URL the Browse tab's WebView is on. Used by the shell to
 /// hoist an in-browser YouTube video into the native audio queue when
 /// the app is backgrounded (so playback continues instead of stopping
 /// as soon as the WebView loses its surface).
 final browserCurrentUrlProvider = StateProvider<String?>((_) => null);
 
-/// Live position (seconds) of the video element inside the Browse
-/// tab's WebView. Populated by a JS poller injected into every /watch
-/// page; consumed by the shell so background-hoist seeks the native
-/// audio player to the same second the user was watching.
+/// Live position (seconds) of an actively playing video element inside the
+/// Browse tab. The callback is activation- and video-identity-gated.
 final browserVideoPositionProvider = StateProvider<double>((_) => 0.0);
 
-/// When the shell needs the Browse tab to seek its WebView video and
-/// resume playback (after handing native audio back on app-resume),
-/// it publishes the target seconds here. BrowserScreen watches this
-/// and issues the JS evaluate on its next frame. Set to a negative
-/// number to signal "no pending resume".
-final browserResumeSecondsProvider = StateProvider<double>((_) => -1);
+/// One acknowledged native-audio-to-WebView handback. Native playback is
+/// paused only after BrowserScreen confirms that the expected video is
+/// actually playing, preventing both sides from ending up stopped.
+final class BrowserResumeRequest {
+  BrowserResumeRequest({
+    required this.videoId,
+    required this.seconds,
+  });
+
+  final String videoId;
+  final double seconds;
+  final Completer<bool> _completion = Completer<bool>();
+
+  Future<bool> get completed => _completion.future;
+
+  void complete(bool success) {
+    if (!_completion.isCompleted) _completion.complete(success);
+  }
+}
+
+final browserResumeRequestProvider =
+    StateProvider<BrowserResumeRequest?>((_) => null);
 
 /// Reactive view of the full playback queue. Backed by the audio
 /// handler's `queue` subject, which is re-broadcast on every mutation

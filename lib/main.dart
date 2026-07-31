@@ -72,15 +72,17 @@ Future<void> main() async {
   await Hive.initFlutter();
   Hive.registerAdapter(TrackAdapter());
   Hive.registerAdapter(PlaylistAdapter());
-  await Hive.openBox<Track>('favorites');
-  await Hive.openBox<Track>('history');
-  await Hive.openBox<Track>('queue');
-  await Hive.openBox<Playlist>('playlists');
-  await Hive.openBox<String>('recent_searches');
-  await Hive.openBox<dynamic>('settings');
-  await Hive.openBox<dynamic>('listening_stats');
-  await Hive.openBox<dynamic>('lyrics_cache');
-  await Hive.openBox<dynamic>('diagnostics');
+  await Future.wait<dynamic>([
+    Hive.openBox<Track>('favorites'),
+    Hive.openBox<Track>('history'),
+    Hive.openBox<Track>('queue'),
+    Hive.openBox<Playlist>('playlists'),
+    Hive.openBox<String>('recent_searches'),
+    Hive.openBox<dynamic>('settings'),
+    Hive.openBox<dynamic>('listening_stats'),
+    Hive.openBox<dynamic>('lyrics_cache'),
+    Hive.openBox<dynamic>('diagnostics'),
+  ]);
 
   diagnosticService = DiagnosticService.fromOpenBox();
   dataManagementService = DataManagementService();

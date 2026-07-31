@@ -46,6 +46,10 @@ class _MainShellState extends ConsumerState<MainShell>
   void dispose() {
     _hoistGeneration++;
     _isForeground = false;
+    ref.read(browserActiveProvider.notifier).state = false;
+    final resumeRequest = ref.read(browserResumeRequestProvider);
+    resumeRequest?.complete(false);
+    ref.read(browserResumeRequestProvider.notifier).state = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -88,17 +92,6 @@ class _MainShellState extends ConsumerState<MainShell>
     if (_warmingForVideoId == id) return;
 
     final request = ++_warmRequest;
-    // Never warm if the user has active native playback of a DIFFERENT
-    // track — we'd trample their session. Advancing the request first also
-    // prevents an older URL's pending warm from becoming current afterward.
-    final currentTrack = ref.read(currentTrackProvider).valueOrNull;
-    if (currentTrack != null &&
-        currentTrack.sourceVideoId != id &&
-        ref.read(audioHandlerProvider).rawPlayer.playing) {
-      _warmingForVideoId = null;
-      return;
-    }
-
     _warmingForVideoId = id;
     try {
       final yt = ref.read(youtubeSourceProvider);
@@ -122,6 +115,8 @@ class _MainShellState extends ConsumerState<MainShell>
     if (kIsWeb) return;
     if (state == AppLifecycleState.resumed) {
       _isForeground = true;
+      ref.read(browserActiveProvider.notifier).state =
+          _index == _browseTabIndex;
       final generation = _hoistGeneration;
       unawaited(_maybeReturnToBrowse(generation));
       return;
@@ -131,6 +126,7 @@ class _MainShellState extends ConsumerState<MainShell>
       return;
     }
     _isForeground = false;
+    ref.read(browserActiveProvider.notifier).state = false;
     if (_index != _browseTabIndex) return;
     final urlStr = ref.read(browserCurrentUrlProvider);
     if (urlStr == null || urlStr.isEmpty) return;
@@ -244,37 +240,38 @@ class _MainShellState extends ConsumerState<MainShell>
     if (!mounted ||
         !_isForeground ||
         generation != _hoistGeneration ||
-        _lastHoistedId != hoistedId) {
+        _lastHoistedId != hoistedId ||
+        _index != _browseTabIndex) {
       return;
     }
 
-    _lastHoistedId = null; // allow another hoist next background
-    _hoistTask = null;
-    if (_index != _browseTabIndex) return;
     final handler = ref.read(audioHandlerProvider);
     final current = handler.currentTrack;
     if (current == null || current.sourceVideoId != hoistedId) return;
 
-    // Where should the video jump back to? Take native audio's live
-    // position; that's the exact moment the user is hearing right now.
+    // Ask the WebView to seek and play, and require an acknowledgement that
+    // playback really started. If Chromium is suspended or rejects play(),
+    // native audio remains alive instead of leaving both players stopped.
     final resumeSec = handler.rawPlayer.position.inMilliseconds / 1000.0;
-
-    // Fire the JS but don't block on it — we want the pause + snackbar
-    // to happen even if the browser is slow to respond.
-    unawaited(_seekBrowserVideoAndPlay(resumeSec));
-
-    // Small delay so the WebView has a beat to start decoding before
-    // we cut native audio — avoids an audible gap.
-    await Future.delayed(const Duration(milliseconds: 300));
-    if (!mounted ||
+    final browserPlaying = await _seekBrowserVideoAndPlay(
+      videoId: hoistedId,
+      seconds: resumeSec,
+    );
+    if (!browserPlaying ||
+        !mounted ||
         !_isForeground ||
         generation != _hoistGeneration ||
         _index != _browseTabIndex) {
       return;
     }
+
     try {
       await handler.pause();
-    } catch (_) {}
+    } catch (_) {
+      return;
+    }
+    _lastHoistedId = null; // allow another hoist next background
+    _hoistTask = null;
     if (mounted) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -288,12 +285,24 @@ class _MainShellState extends ConsumerState<MainShell>
     }
   }
 
-  Future<void> _seekBrowserVideoAndPlay(double seconds) async {
-    // We can't reach into BrowserScreen's InAppWebViewController from
-    // here — the shell isn't the WebView owner. Publish the desired
-    // resume position via a provider; BrowserScreen listens and does
-    // the JS eval on its next frame.
-    ref.read(browserResumeSecondsProvider.notifier).state = seconds;
+  Future<bool> _seekBrowserVideoAndPlay({
+    required String videoId,
+    required double seconds,
+  }) async {
+    final previous = ref.read(browserResumeRequestProvider);
+    previous?.complete(false);
+    final request = BrowserResumeRequest(videoId: videoId, seconds: seconds);
+    ref.read(browserResumeRequestProvider.notifier).state = request;
+    try {
+      return await request.completed.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => false,
+      );
+    } finally {
+      if (identical(ref.read(browserResumeRequestProvider), request)) {
+        ref.read(browserResumeRequestProvider.notifier).state = null;
+      }
+    }
   }
 
   String? _extractVideoId(Uri uri) {
@@ -426,6 +435,8 @@ class _MainShellState extends ConsumerState<MainShell>
             selectedIndex: _index,
             onDestinationSelected: (i) {
               _visited.add(i);
+              ref.read(browserActiveProvider.notifier).state =
+                  !kIsWeb && _isForeground && i == _browseTabIndex;
               setState(() => _index = i);
             },
             destinations: _destinations,
