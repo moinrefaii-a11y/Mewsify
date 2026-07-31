@@ -123,16 +123,19 @@ class MelodyAudioHandler extends BaseAudioHandler
   Timer? _crossfadeWatchdog;
   bool _crossfading = false;
 
-  /// Generations currently resolving lazy concat tails. Tracking per
-  /// generation lets a replacement queue begin resolving immediately while
-  /// stale work from the previous queue winds down.
-  final Set<int> _upcomingResolutionsInFlight = <int>{};
+  /// Lazy materialization work keyed by queue generation. Callers share and
+  /// await the same future instead of treating an already-running resolve as
+  /// complete, which previously made Next silently do nothing.
+  final Map<int, Future<void>> _upcomingResolutionTasks = <int, Future<void>>{};
 
   /// Changes whenever the logical queue is replaced or structurally mutated.
   /// Async source and recommendation work must verify both this value and the
   /// captured track identity before committing a result.
   int _queueGeneration = 0;
-  final Set<int> _relatedRequestsInFlight = <int>{};
+
+  /// Related-track fetches are also shared per generation so transport and
+  /// end-of-track callers can await an existing autoplay request.
+  final Map<int, Future<void>> _relatedRequestTasks = <int, Future<void>>{};
 
   bool _sameTrackIdentity(Track left, Track right) =>
       left.id == right.id && left.sourceVideoId == right.sourceVideoId;
@@ -334,6 +337,19 @@ class MelodyAudioHandler extends BaseAudioHandler
     required int startAt,
     int initialResolveCount = 3,
   }) async {
+    // A previous queue may still be resolving a source or committing a concat
+    // add. Wait for those mutations to settle before clear/rebuild; otherwise
+    // tapping a channel video while music is playing can lose the new source.
+    final pendingResolutions =
+        List<Future<void>>.of(_upcomingResolutionTasks.values);
+    if (pendingResolutions.isNotEmpty) {
+      await Future.wait(
+        pendingResolutions.map(
+          (task) => task.catchError((Object _, StackTrace __) {}),
+        ),
+      );
+    }
+
     final generation = _queueGeneration;
     await _concat.clear();
     if (generation != _queueGeneration) return;
@@ -408,111 +424,131 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// Called after every index change. Ensures the concat source has
   /// resolved sources for the next couple of tracks so just_audio's
   /// native auto-advance can jump straight to them.
-  Future<void> _ensureUpcomingResolved() async {
-    if (_queue.isEmpty) return;
+  Future<void> _ensureUpcomingResolved() {
+    if (_queue.isEmpty) return Future<void>.value();
     final generation = _queueGeneration;
-    if (!_upcomingResolutionsInFlight.add(generation)) return;
-    var retryCurrentGeneration = false;
-    try {
-      final currentConcatIndex =
-          _player.currentIndex ?? (_currentIndex - _concatStartIndex);
-      // Keep two materialized sources after the active source.
-      while (generation == _queueGeneration &&
-          _concat.length < currentConcatIndex + 3) {
-        final expectedConcatLength = _concat.length;
-        final queueIndex = _concatStartIndex + expectedConcatLength;
-        if (queueIndex < 0 || queueIndex >= _queue.length) break;
-        final track = _queue[queueIndex];
-        final src = await _makeSource(track);
+    final existing = _upcomingResolutionTasks[generation];
+    if (existing != null) return existing;
 
-        // URL resolution may finish after a tap, reorder, removal, or related
-        // append changed the logical queue. Never commit that stale source.
-        if (generation != _queueGeneration ||
-            queueIndex >= _queue.length ||
-            _concat.length != expectedConcatLength ||
-            !_sameTrackIdentity(_queue[queueIndex], track)) {
-          return;
-        }
-
-        if (src != null) {
-          await _concat.add(src);
-        } else {
-          // Removing at the window tail preserves its contiguous mapping.
-          _queue.removeAt(queueIndex);
-          _markQueueStructureChanged();
-          queue.add(_queue.map((t) => t.toMediaItem()).toList());
-          unawaited(_persistQueue());
-          retryCurrentGeneration = true;
-          return;
-        }
+    late final Future<void> task;
+    task = _resolveUpcoming(generation).whenComplete(() {
+      if (identical(_upcomingResolutionTasks[generation], task)) {
+        _upcomingResolutionTasks.remove(generation);
       }
-    } finally {
-      _upcomingResolutionsInFlight.remove(generation);
-      if (retryCurrentGeneration) unawaited(_ensureUpcomingResolved());
+    });
+    _upcomingResolutionTasks[generation] = task;
+    return task;
+  }
+
+  Future<void> _resolveUpcoming(int generation) async {
+    var retryCurrentQueue = false;
+    final currentConcatIndex =
+        _player.currentIndex ?? (_currentIndex - _concatStartIndex);
+    // Keep two materialized sources after the active source.
+    while (generation == _queueGeneration &&
+        _concat.length < currentConcatIndex + 3) {
+      final expectedConcatLength = _concat.length;
+      final queueIndex = _concatStartIndex + expectedConcatLength;
+      if (queueIndex < 0 || queueIndex >= _queue.length) break;
+      final track = _queue[queueIndex];
+      final src = await _makeSource(track);
+
+      // URL resolution may finish after a tap, reorder, removal, or related
+      // append changed the logical queue. Never commit that stale source.
+      if (generation != _queueGeneration ||
+          queueIndex >= _queue.length ||
+          _concat.length != expectedConcatLength ||
+          !_sameTrackIdentity(_queue[queueIndex], track)) {
+        return;
+      }
+
+      if (src != null) {
+        await _concat.add(src);
+      } else {
+        // Removing at the window tail preserves its contiguous mapping.
+        _queue.removeAt(queueIndex);
+        _markQueueStructureChanged();
+        queue.add(_queue.map((t) => t.toMediaItem()).toList());
+        unawaited(_persistQueue());
+        retryCurrentQueue = true;
+        break;
+      }
     }
+
+    if (retryCurrentQueue) await _ensureUpcomingResolved();
   }
 
   /// If we're within 3 items of the tail of the logical queue, fetch
   /// related tracks and append. This is the "infinite radio" behaviour
   /// Spotify/YMusic use.
-  Future<void> _maybeAppendRelated() async {
-    if (_currentIndex + 3 < _queue.length || _queue.isEmpty) return;
+  Future<void> _maybeAppendRelated() {
+    if (_currentIndex + 3 < _queue.length || _queue.isEmpty) {
+      return Future<void>.value();
+    }
 
     final generation = _queueGeneration;
-    if (!_relatedRequestsInFlight.add(generation)) return;
+    final existing = _relatedRequestTasks[generation];
+    if (existing != null) return existing;
     final seed = _queue.last;
+
+    late final Future<void> task;
+    task = _appendRelated(generation, seed).whenComplete(() {
+      if (identical(_relatedRequestTasks[generation], task)) {
+        _relatedRequestTasks.remove(generation);
+      }
+    });
+    _relatedRequestTasks[generation] = task;
+    return task;
+  }
+
+  Future<void> _appendRelated(int generation, Track seed) async {
+    List<Track> pool = const [];
     try {
-      List<Track> pool = const [];
+      pool = await _yt.related(seed.sourceVideoId, limit: 15);
+    } catch (_) {}
+    if (pool.isEmpty) {
       try {
-        pool = await _yt.related(seed.sourceVideoId, limit: 15);
+        pool = await _yt.search(seed.artist, limit: 15);
       } catch (_) {}
-      if (pool.isEmpty) {
-        try {
-          pool = await _yt.search(seed.artist, limit: 15);
-        } catch (_) {}
-      }
-
-      // Never inspect or append to a changed queue using results fetched for
-      // an older generation or a different tail track. A replacement
-      // generation may have its own request in flight at the same time.
-      if (generation != _queueGeneration ||
-          _queue.isEmpty ||
-          !_sameTrackIdentity(_queue.last, seed)) {
-        return;
-      }
-
-      // Build a set of normalized titles already in the queue so we
-      // don't re-add the same song from a different channel (VEVO vs
-      // Topic vs lyric-video re-uploads) — that was the "next plays the
-      // same song again with a different channel name" bug.
-      final seenTitles = _queue.map((t) => _normTitle(t.title)).toSet();
-      final picks = <Track>[];
-      for (final t in pool) {
-        if (_queue.contains(t)) continue;
-        if (!_reasonableDuration(t)) continue;
-        if (_titleLooksLong(t.title)) continue; // drop hour-long mixes
-        final norm = _normTitle(t.title);
-        if (norm.isEmpty || seenTitles.contains(norm)) continue;
-        seenTitles.add(norm);
-        picks.add(t);
-        if (picks.length >= 8) break;
-      }
-      if (picks.isEmpty ||
-          generation != _queueGeneration ||
-          _queue.isEmpty ||
-          !_sameTrackIdentity(_queue.last, seed)) {
-        return;
-      }
-      _queue.addAll(picks);
-      _markQueueStructureChanged();
-      queue.add(_queue.map((t) => t.toMediaItem()).toList());
-      unawaited(_persistQueue());
-      // Kick off resolution for the new items so they're ready when we
-      // reach them.
-      unawaited(_ensureUpcomingResolved());
-    } finally {
-      _relatedRequestsInFlight.remove(generation);
     }
+
+    // Never inspect or append to a changed queue using results fetched for
+    // an older generation or a different tail track. A replacement
+    // generation may have its own request in flight at the same time.
+    if (generation != _queueGeneration ||
+        _queue.isEmpty ||
+        !_sameTrackIdentity(_queue.last, seed)) {
+      return;
+    }
+
+    // Build a set of normalized titles already in the queue so we
+    // don't re-add the same song from a different channel (VEVO vs
+    // Topic vs lyric-video re-uploads).
+    final seenTitles = _queue.map((t) => _normTitle(t.title)).toSet();
+    final picks = <Track>[];
+    for (final t in pool) {
+      if (_queue.contains(t)) continue;
+      if (!_reasonableDuration(t)) continue;
+      if (_titleLooksLong(t.title)) continue;
+      final norm = _normTitle(t.title);
+      if (norm.isEmpty || seenTitles.contains(norm)) continue;
+      seenTitles.add(norm);
+      picks.add(t);
+      if (picks.length >= 8) break;
+    }
+    if (picks.isEmpty ||
+        generation != _queueGeneration ||
+        _queue.isEmpty ||
+        !_sameTrackIdentity(_queue.last, seed)) {
+      return;
+    }
+    _queue.addAll(picks);
+    _markQueueStructureChanged();
+    queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    unawaited(_persistQueue());
+    // Materialize the newly appended tail as part of this operation so
+    // transport/end-of-track callers awaiting recommendations can advance.
+    await _ensureUpcomingResolved();
   }
 
   bool _reasonableDuration(Track t) {

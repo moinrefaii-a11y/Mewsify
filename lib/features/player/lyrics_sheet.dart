@@ -14,7 +14,7 @@ class LyricsSheet extends ConsumerStatefulWidget {
 
 class _LyricsSheetState extends ConsumerState<LyricsSheet> {
   late final LyricsService _service = LyricsService();
-  String? _requestedTrackId;
+  String? _requestFingerprint;
   Track? _requestedTrack;
   Future<LyricsDocument?>? _request;
 
@@ -25,8 +25,15 @@ class _LyricsSheetState extends ConsumerState<LyricsSheet> {
   }
 
   void _ensureRequest(Track track) {
-    if (_requestedTrackId == track.id) return;
-    _requestedTrackId = track.id;
+    final fingerprint = <Object?>[
+      track.id,
+      track.title,
+      track.artist,
+      track.album,
+      track.duration.inSeconds,
+    ].join('|');
+    if (_requestFingerprint == fingerprint) return;
+    _requestFingerprint = fingerprint;
     _requestedTrack = track;
     _request = _fetch(track);
   }

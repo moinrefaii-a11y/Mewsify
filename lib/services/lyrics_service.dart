@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:hive/hive.dart';
 import 'package:http/http.dart' as http;
@@ -59,8 +60,8 @@ class LyricsService {
     Duration? duration,
     bool forceRefresh = false,
   }) async {
-    final artist = artistName.trim();
-    final track = trackName.trim();
+    final artist = _canonicalMetadata(artistName, artist: true);
+    final track = _canonicalMetadata(trackName);
     if (artist.isEmpty || track.isEmpty) return null;
 
     final album = albumName?.trim();
@@ -87,7 +88,7 @@ class LyricsService {
         uri,
         headers: const {
           'Accept': 'application/json',
-          'User-Agent': 'MewSify/0.9.7 lyrics-client',
+          'User-Agent': 'MewSify/0.9.11 lyrics-client',
         },
       ).timeout(_timeout);
 
@@ -106,6 +107,18 @@ class LyricsService {
         throw const LyricsException('Lyrics service returned invalid data.');
       }
       final payload = Map<String, dynamic>.from(decoded);
+      if (!_matchesResponse(
+        payload,
+        expectedArtist: artist,
+        expectedTrack: track,
+        expectedDuration: usableDuration,
+      )) {
+        // LRCLIB can return a loose title match with completely unrelated
+        // lyrics. Reject it before parsing/caching instead of showing text
+        // from another song or language.
+        await _writeNotFound(key);
+        return null;
+      }
       final synced = payload['syncedLyrics'];
       final plain = payload['plainLyrics'];
       final lines = synced is String ? parseLrc(synced) : const <LyricsLine>[];
@@ -341,6 +354,97 @@ class LyricsService {
     );
   }
 
+  static String _canonicalMetadata(String value, {bool artist = false}) {
+    var result = value.trim();
+    result = result.replaceAll(
+      RegExp(r'\s*-\s*Topic\s*$', caseSensitive: false),
+      '',
+    );
+    if (artist) {
+      result = result.replaceAll(
+        RegExp(r'\s*(?:VEVO|Official)\s*$', caseSensitive: false),
+        '',
+      );
+    } else {
+      const noise =
+          r'official|lyrics?|video|audio|visuali[sz]er|music video|4k|hd';
+      result = result
+          .replaceAll(
+            RegExp('\\([^)]*(?:$noise)[^)]*\\)', caseSensitive: false),
+            ' ',
+          )
+          .replaceAll(
+            RegExp('\\[[^]]*(?:$noise)[^]]*\\]', caseSensitive: false),
+            ' ',
+          )
+          .replaceAll(
+            RegExp('\\s*[|•]\\s*(?:$noise).*', caseSensitive: false),
+            ' ',
+          );
+    }
+    return result.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  static String _normalizeIdentity(String value) {
+    return _canonicalMetadata(value)
+        .toLowerCase()
+        .replaceAll(
+          RegExp(r'''[_\-–—|/\\:;,.!?()\[\]{}"“”'‘’]+'''),
+          ' ',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  static double _identitySimilarity(String left, String right) {
+    final a = _normalizeIdentity(left);
+    final b = _normalizeIdentity(right);
+    if (a.isEmpty || b.isEmpty) return 0;
+    if (a == b) return 1;
+    if (a.contains(b) || b.contains(a)) return 0.92;
+    final aTokens = a.split(' ').toSet();
+    final bTokens = b.split(' ').toSet();
+    final shared = aTokens.intersection(bTokens).length;
+    if (shared == 0) return 0;
+    final coverage = shared / min(aTokens.length, bTokens.length);
+    final union = aTokens.union(bTokens).length;
+    final jaccard = union == 0 ? 0.0 : shared / union;
+    return max(coverage, jaccard);
+  }
+
+  static bool _matchesResponse(
+    Map<String, dynamic> payload, {
+    required String expectedArtist,
+    required String expectedTrack,
+    required Duration? expectedDuration,
+  }) {
+    final returnedTrack = payload['trackName']?.toString().trim() ?? '';
+    if (returnedTrack.isEmpty) return false;
+    final titleScore = _identitySimilarity(expectedTrack, returnedTrack);
+    if (titleScore < 0.62) return false;
+
+    var durationStrong = false;
+    final rawDuration = payload['duration'];
+    final returnedSeconds = rawDuration is num
+        ? rawDuration.toDouble()
+        : double.tryParse(rawDuration?.toString() ?? '');
+    if (expectedDuration != null && returnedSeconds != null) {
+      final expectedSeconds = expectedDuration.inMilliseconds / 1000;
+      final tolerance = max(6.0, expectedSeconds * 0.04);
+      if ((returnedSeconds - expectedSeconds).abs() > tolerance) return false;
+      durationStrong = true;
+    }
+
+    final returnedArtist = payload['artistName']?.toString().trim() ?? '';
+    if (expectedArtist.isNotEmpty && returnedArtist.isNotEmpty) {
+      final artistScore = _identitySimilarity(expectedArtist, returnedArtist);
+      if (artistScore < 0.35 && !(titleScore >= 0.9 && durationStrong)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   static String _cacheKey(
     String artist,
     String track,
@@ -350,6 +454,7 @@ class LyricsService {
     String normalize(String value) =>
         value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
     return <String>[
+      'v2',
       normalize(artist),
       normalize(track),
       normalize(album ?? ''),

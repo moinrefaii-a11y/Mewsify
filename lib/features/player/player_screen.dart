@@ -92,8 +92,24 @@ class PlayerScreen extends ConsumerWidget {
                         onSeek: (p) => ref.read(audioHandlerProvider).seek(p),
                       ),
                       const SizedBox(height: 8),
-                      _Transport(
-                        handler: ref.read(audioHandlerProvider),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .surfaceContainer
+                              .withValues(alpha: 0.42),
+                          borderRadius: BorderRadius.circular(30),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.08),
+                          ),
+                        ),
+                        child: _Transport(
+                          handler: ref.read(audioHandlerProvider),
+                        ),
                       ),
                       const SizedBox(height: 8),
                       const _ExtrasRow(),
@@ -230,23 +246,46 @@ class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop> {
                   ),
           );
         }
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 600),
-          curve: Curves.easeOut,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              stops: const [0.0, 0.45, 1.0],
-              colors: [
-                (palette?.primary ?? base).withValues(alpha: 0.72),
-                Color.lerp(palette?.secondary ?? base, base, 0.4)
-                        ?.withValues(alpha: 0.88) ??
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 600),
+              curve: Curves.easeOut,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  stops: const [0.0, 0.45, 1.0],
+                  colors: [
+                    (palette?.primary ?? base).withValues(alpha: 0.72),
+                    Color.lerp(palette?.secondary ?? base, base, 0.4)
+                            ?.withValues(alpha: 0.88) ??
+                        base,
                     base,
-                base,
-              ],
+                  ],
+                ),
+              ),
             ),
-          ),
+            // Static palette glows add depth without blur, tickers, or
+            // continuous full-screen repainting.
+            Positioned(
+              top: -90,
+              right: -100,
+              child: Container(
+                width: 290,
+                height: 290,
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    colors: [
+                      (palette?.secondary ?? base).withValues(alpha: 0.28),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
         );
       },
     );
@@ -288,10 +327,28 @@ class _Header extends StatelessWidget {
           onPressed: () => Navigator.pop(context),
         ),
         const Spacer(),
-        const Text(
-          'NOW PLAYING',
-          style: TextStyle(
-              fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.4),
+        const Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'PLAYING FROM',
+              style: TextStyle(
+                fontSize: 9,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 1.8,
+                color: Colors.white60,
+              ),
+            ),
+            SizedBox(height: 2),
+            Text(
+              'MewSify Radio',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.2,
+              ),
+            ),
+          ],
         ),
         const Spacer(),
         // Video / photo mode toggle, like YMusic
@@ -368,6 +425,12 @@ class _ArtworkState extends ConsumerState<_Artwork> {
                   offset: const Offset(0, 12),
                 ),
               ],
+            ),
+            foregroundDecoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.12),
+              ),
             ),
             child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 350),
@@ -814,32 +877,47 @@ class _ExtraButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = active ? Theme.of(context).colorScheme.primary : null;
-    return Semantics(
-      button: true,
-      label: '$label player control',
-      child: Tooltip(
-        message: label,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 56, minWidth: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(icon, color: color),
-                  const SizedBox(height: 2),
-                  Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.fade,
-                    softWrap: false,
-                    style: TextStyle(fontSize: 10.5, color: color),
+    final scheme = Theme.of(context).colorScheme;
+    final color = active ? scheme.primary : scheme.onSurface;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Semantics(
+        button: true,
+        label: '$label player control',
+        child: Tooltip(
+          message: label,
+          child: Material(
+            color: active
+                ? scheme.primary.withValues(alpha: 0.16)
+                : scheme.surfaceContainer.withValues(alpha: 0.36),
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onTap,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 56, minWidth: 48),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(icon, color: color, size: 22),
+                      const SizedBox(height: 3),
+                      Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.fade,
+                        softWrap: false,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          color: color,
+                        ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
