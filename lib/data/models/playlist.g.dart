@@ -19,13 +19,14 @@ class PlaylistAdapter extends TypeAdapter<Playlist> {
       name: fields[1] as String,
       tracks: ((fields[2] as List?) ?? const []).cast<Track>(),
       createdAt: DateTime.fromMillisecondsSinceEpoch(fields[3] as int),
+      customCoverUrl: fields[4] is String ? fields[4] as String : null,
     );
   }
 
   @override
   void write(BinaryWriter writer, Playlist obj) {
     writer
-      ..writeByte(4)
+      ..writeByte(5)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -33,6 +34,8 @@ class PlaylistAdapter extends TypeAdapter<Playlist> {
       ..writeByte(2)
       ..write(obj.tracks)
       ..writeByte(3)
-      ..write(obj.createdAt.millisecondsSinceEpoch);
+      ..write(obj.createdAt.millisecondsSinceEpoch)
+      ..writeByte(4)
+      ..write(obj.customCoverUrl);
   }
 }

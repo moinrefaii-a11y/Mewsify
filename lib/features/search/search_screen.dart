@@ -12,6 +12,7 @@ import '../../data/sources/piped_source.dart';
 import '../../data/sources/youtube_source.dart';
 import '../../widgets/pressable.dart';
 import '../../widgets/track_actions_sheet.dart';
+import '../../widgets/track_artwork.dart';
 import '../../widgets/track_tile.dart';
 import '../artist/artist_screen.dart';
 
@@ -28,9 +29,39 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   final _focusNode = FocusNode();
   Timer? _debounce;
 
-  /// Cache of results keyed by category so switching tabs is instant
-  /// once we've fetched at least once.
-  final Map<SearchCategory, List<Track>> _resultsByCategory = {};
+  /// Result/loading/error state is keyed by normalized query + category.
+  /// This prevents a result from an older query appearing in a new tab.
+  final Map<String, List<Track>> _resultsByKey = {};
+  final Set<String> _loadingKeys = {};
+  final Map<String, String> _errorsByKey = {};
+  final Map<String, int> _requestTokens = {};
+  int _nextRequestToken = 0;
+
+  /// Link imports can mutate playback state, so they use a global operation
+  /// generation in addition to the per-search-key tokens above. Starting any
+  /// new query invalidates an older import before it can commit its result.
+  int _operationGeneration = 0;
+  String? _activeImportKey;
+  Future<void> _importCommitTail = Future<void>.value();
+  bool _disposed = false;
+
+  bool get _isAlive => !_disposed && mounted;
+
+  int _beginOperation() {
+    final generation = ++_operationGeneration;
+    final staleImportKey = _activeImportKey;
+    _activeImportKey = null;
+    if (staleImportKey != null) _loadingKeys.remove(staleImportKey);
+    return generation;
+  }
+
+  bool _isCurrentImport(int generation) =>
+      _isAlive && generation == _operationGeneration;
+
+  String _normalizedQuery(String value) =>
+      value.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+  String _key(String query, SearchCategory category) =>
+      '${_normalizedQuery(query)}|${category.name}';
 
   // --- Voice search state ----------------------------------------------
   final stt.SpeechToText _speech = stt.SpeechToText();
@@ -57,7 +88,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
 
   Future<void> _saveRecent(String q) async {
     final query = q.trim();
-    if (query.isEmpty) return;
+    if (query.isEmpty || !_isAlive) return;
     final box = _recentSearches;
     // De-dupe: remove any existing match before pushing the new one to
     // the end so "most recently used" is always at the top.
@@ -69,166 +100,315 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
         .toList();
     for (final k in keysToDelete) {
       await box.delete(k);
+      if (!_isAlive) return;
     }
     await box.add(query);
+    if (!_isAlive) return;
     // Cap at 25 entries.
     while (box.length > 25) {
       await box.deleteAt(0);
+      if (!_isAlive) return;
     }
   }
 
   Future<void> _clearRecents() async {
-    await _recentSearches.clear();
+    final box = _recentSearches;
+    await box.clear();
+    if (!mounted || !_isAlive) return;
     setState(() {});
   }
 
   void _onTabChanged() {
-    if (_tabs.indexIsChanging) return;
+    if (!_isAlive || _tabs.indexIsChanging) return;
     final query = _controller.text.trim();
     if (query.isEmpty) return;
     final category = _tabCategories[_tabs.index];
-    if (_resultsByCategory[category] == null) {
-      _runSearch(query);
+    final key = _key(query, category);
+    if (!_resultsByKey.containsKey(key) && !_loadingKeys.contains(key)) {
+      unawaited(_runSearch(query, category: category));
     } else {
       setState(() {});
     }
   }
 
   void _onChanged(String value) {
+    if (!_isAlive) return;
+    _beginOperation();
     setState(() {});
     _debounce?.cancel();
-    if (value.trim().isEmpty) {
-      _resultsByCategory.clear();
-      return;
-    }
-    _debounce =
-        Timer(const Duration(milliseconds: 350), () => _runSearch(value));
+    if (value.trim().isEmpty) return;
+    _debounce = Timer(const Duration(milliseconds: 350), () {
+      if (_isAlive) unawaited(_runSearch(value));
+    });
   }
 
-  Future<void> _runSearch(String query) async {
-    final parsed = YouTubeSource.parseUrl(query);
+  Future<void> _submitSearch(String query) {
+    _debounce?.cancel();
+    return _runSearch(query);
+  }
+
+  Future<void> _runSearch(
+    String query, {
+    SearchCategory? category,
+  }) async {
+    final cleanQuery = query.trim();
+    if (cleanQuery.isEmpty || !_isAlive) return;
+    final operationGeneration = _beginOperation();
+    final parsed = YouTubeSource.parseUrl(cleanQuery);
     if (parsed != null) {
-      await _import(parsed.$1, parsed.$2);
+      await _import(
+        parsed.$1,
+        parsed.$2,
+        cleanQuery,
+        operationGeneration,
+      );
       return;
     }
 
-    final category = _tabCategories[_tabs.index];
-    ref.read(searchLoadingProvider.notifier).state = true;
+    final selected = category ?? _tabCategories[_tabs.index];
+    final key = _key(cleanQuery, selected);
+    final token = ++_nextRequestToken;
+    final source = ref.read(youtubeSourceProvider);
+    final diagnostics = ref.read(diagnosticServiceProvider);
+    _requestTokens[key] = token;
+    setState(() {
+      _loadingKeys.add(key);
+      _errorsByKey.remove(key);
+    });
+
     try {
-      final results = await ref
-          .read(youtubeSourceProvider)
-          .search(query, category: category);
-      _resultsByCategory[category] = results;
-      if (results.isNotEmpty) await _saveRecent(query);
-      if (mounted) setState(() {});
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Search failed: $e')),
-        );
+      var results = await source.search(cleanQuery, category: selected);
+      if (!_isAlive || _requestTokens[key] != token) return;
+      if (selected == SearchCategory.songs) {
+        final songs = results
+            .where(
+                (track) => looksLikeASong(track, requireKnownDuration: false))
+            .toList();
+        if (songs.isNotEmpty) results = songs;
+      }
+      if (!_isAlive || _requestTokens[key] != token) return;
+      _resultsByKey[key] = results;
+      if (results.isNotEmpty) await _saveRecent(cleanQuery);
+    } catch (_) {
+      unawaited(
+        diagnostics.warning(
+          'Search request failed',
+          source: 'search',
+        ),
+      );
+      if (_isAlive && _requestTokens[key] == token) {
+        _errorsByKey[key] = 'Could not load results. Check your connection.';
       }
     } finally {
-      ref.read(searchLoadingProvider.notifier).state = false;
+      if (_isAlive && _requestTokens[key] == token) {
+        setState(() => _loadingKeys.remove(key));
+      }
     }
   }
 
-  Future<void> _import(String kind, String id) async {
-    ref.read(searchLoadingProvider.notifier).state = true;
+  /// Serializing playback commits closes the remaining race where an older
+  /// queue mutation has already started when a newer import finishes. The
+  /// newer commit always runs after it and therefore remains authoritative.
+  Future<bool> _commitImport(
+    int generation,
+    Future<void> Function() commit,
+  ) async {
+    final previousCommit = _importCommitTail;
+    final completed = Completer<void>();
+    _importCommitTail = completed.future;
     try {
-      final yt = ref.read(youtubeSourceProvider);
+      await previousCommit;
+      if (!_isCurrentImport(generation)) return false;
+      await commit();
+      return _isCurrentImport(generation);
+    } finally {
+      completed.complete();
+    }
+  }
+
+  Future<void> _import(
+    String kind,
+    String id,
+    String query,
+    int generation,
+  ) async {
+    if (!_isCurrentImport(generation)) return;
+    final key = _key(query, SearchCategory.songs);
+    final source = ref.read(youtubeSourceProvider);
+    final audioHandler = ref.read(audioHandlerProvider);
+    final library = ref.read(libraryProvider);
+    final diagnostics = ref.read(diagnosticServiceProvider);
+    _activeImportKey = key;
+    setState(() {
+      _loadingKeys.add(key);
+      _errorsByKey.remove(key);
+    });
+
+    try {
       if (kind == 'playlist') {
-        final tracks = await yt.playlistTracks(id);
-        if (tracks.isEmpty) throw 'Playlist is empty or unavailable';
-        await ref.read(audioHandlerProvider).setQueue(tracks);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-                content: Text('Loaded ${tracks.length} tracks from playlist')),
-          );
-        }
-        _resultsByCategory[SearchCategory.songs] = tracks;
-        if (mounted) setState(() {});
-      } else {
-        final track = await yt.getTrack(id);
-        await ref.read(audioHandlerProvider).playWithAutoplay(track);
-        await ref.read(libraryProvider).recordPlay(track);
-        _resultsByCategory[SearchCategory.songs] = [track];
-        if (mounted) setState(() {});
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Import failed: $e')),
+        final tracks = await source.playlistTracks(id);
+        if (!_isCurrentImport(generation)) return;
+        if (tracks.isEmpty) throw StateError('Playlist unavailable');
+        final committed = await _commitImport(
+          generation,
+          () async {
+            if (!_isCurrentImport(generation)) return;
+            await audioHandler.setQueue(tracks);
+          },
         );
+        if (!committed || !_isCurrentImport(generation)) return;
+        _resultsByKey[key] = tracks;
+        if (!mounted || !_isCurrentImport(generation)) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Loaded ${tracks.length} tracks from playlist'),
+          ),
+        );
+      } else {
+        final track = await source.getTrack(id);
+        if (!_isCurrentImport(generation)) return;
+        final committed = await _commitImport(generation, () async {
+          if (!_isCurrentImport(generation)) return;
+          await audioHandler.playWithAutoplay(track);
+          if (!_isCurrentImport(generation)) return;
+          await library.recordPlay(track);
+        });
+        if (!committed || !_isCurrentImport(generation)) return;
+        _resultsByKey[key] = [track];
+      }
+      if (_isCurrentImport(generation)) _tabs.animateTo(1);
+    } catch (_) {
+      unawaited(
+        diagnostics.warning(
+          'Link import failed',
+          source: 'search',
+        ),
+      );
+      if (_isCurrentImport(generation)) {
+        _errorsByKey[key] =
+            'Could not import this YouTube link. Please try again.';
       }
     } finally {
-      ref.read(searchLoadingProvider.notifier).state = false;
+      if (_isCurrentImport(generation)) {
+        _activeImportKey = null;
+        setState(() => _loadingKeys.remove(key));
+      }
     }
   }
 
   Future<void> _toggleListening() async {
+    if (!_isAlive) return;
+    final diagnostics = ref.read(diagnosticServiceProvider);
     if (_listening) {
       await _speech.stop();
-      setState(() => _listening = false);
+      if (_isAlive) setState(() => _listening = false);
       return;
     }
     if (!_voiceReady) {
-      _voiceReady = await _speech.initialize(
-        onError: (e) {
-          debugPrint('[Voice] init error: ${e.errorMsg}');
-          if (mounted) setState(() => _listening = false);
+      final ready = await _speech.initialize(
+        onError: (_) {
+          if (!_isAlive) return;
+          unawaited(
+            diagnostics.warning(
+              'Voice search failed',
+              source: 'search',
+            ),
+          );
+          setState(() => _listening = false);
         },
         onStatus: (status) {
+          if (!_isAlive) return;
           if (status == 'notListening' || status == 'done') {
-            if (mounted) setState(() => _listening = false);
+            setState(() => _listening = false);
           }
         },
       );
+      if (!_isAlive || !mounted) return;
+      _voiceReady = ready;
       if (!_voiceReady) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-                content: Text('Microphone permission needed for voice search')),
-          );
-        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Microphone permission needed for voice search'),
+          ),
+        );
         return;
       }
     }
     setState(() => _listening = true);
-    await _speech.listen(
-      onResult: (result) {
-        _controller.text = result.recognizedWords;
-        _onChanged(result.recognizedWords);
-        if (result.finalResult) {
-          _runSearch(result.recognizedWords);
-        }
-      },
-      listenOptions: stt.SpeechListenOptions(
-        listenFor: const Duration(seconds: 8),
-        pauseFor: const Duration(seconds: 2),
-      ),
-    );
+    try {
+      await _speech.listen(
+        onResult: (result) {
+          if (!_isAlive) return;
+          final words = result.recognizedWords;
+          _controller.text = words;
+          _onChanged(words);
+          if (result.finalResult) unawaited(_submitSearch(words));
+        },
+        listenOptions: stt.SpeechListenOptions(
+          listenFor: const Duration(seconds: 8),
+          pauseFor: const Duration(seconds: 2),
+        ),
+      );
+    } catch (_) {
+      unawaited(
+        diagnostics.warning(
+          'Voice search failed',
+          source: 'search',
+        ),
+      );
+      if (_isAlive) {
+        setState(() => _listening = false);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+              content: Text('Voice search is unavailable right now')),
+        );
+      }
+    }
   }
 
   Future<void> _pasteFromClipboard() async {
-    final data = await Clipboard.getData('text/plain');
-    final text = data?.text;
-    if (text == null || text.trim().isEmpty) return;
-    _controller.text = text;
-    _onChanged(text);
-    await _runSearch(text);
+    if (!_isAlive) return;
+    final diagnostics = ref.read(diagnosticServiceProvider);
+    try {
+      final data = await Clipboard.getData('text/plain');
+      if (!_isAlive || !mounted) return;
+      final text = data?.text;
+      if (text == null || text.trim().isEmpty) return;
+      _controller.text = text;
+      _onChanged(text);
+      if (_isAlive) await _submitSearch(text);
+    } catch (_) {
+      unawaited(
+        diagnostics.warning(
+          'Clipboard paste failed',
+          source: 'search',
+        ),
+      );
+      if (_isAlive) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not read the clipboard')),
+        );
+      }
+    }
   }
 
   void _runSuggestion(String s) {
+    if (!_isAlive) return;
     _controller.text = s;
     _focusNode.unfocus();
     _onChanged(s);
-    _runSearch(s);
+    unawaited(_submitSearch(s));
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _operationGeneration++;
     _debounce?.cancel();
+    unawaited(_speech.stop());
+    unawaited(_speech.cancel());
     _controller.dispose();
     _focusNode.dispose();
     _tabs.dispose();
@@ -237,8 +417,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
 
   @override
   Widget build(BuildContext context) {
-    final loading = ref.watch(searchLoadingProvider);
     final hasQuery = _controller.text.trim().isNotEmpty;
+    final activeCategory = _tabCategories[_tabs.index];
+    final activeKey = _key(_controller.text, activeCategory);
+    final loading = hasQuery && _loadingKeys.contains(activeKey);
 
     return SafeArea(
       child: Column(
@@ -249,7 +431,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
               controller: _controller,
               focusNode: _focusNode,
               onChanged: _onChanged,
-              onSubmitted: _runSearch,
+              onSubmitted: _submitSearch,
               textInputAction: TextInputAction.search,
               decoration: InputDecoration(
                 hintText: 'Search or paste a YouTube link',
@@ -313,8 +495,24 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   }
 
   Widget _resultsList(SearchCategory cat) {
-    final results = _resultsByCategory[cat] ?? const [];
+    final query = _controller.text.trim();
+    final key = _key(query, cat);
+    final results = _resultsByKey[key] ?? const <Track>[];
+    final loading = _loadingKeys.contains(key);
+    final error = _errorsByKey[key];
+    final hasCompletedRequest = _resultsByKey.containsKey(key);
     final currentTrack = ref.watch(currentTrackProvider).valueOrNull;
+
+    if (loading && results.isEmpty) return const _SearchSkeleton();
+    if (error != null && results.isEmpty) {
+      return _SearchError(
+        message: error,
+        onRetry: () => _runSearch(query, category: cat),
+      );
+    }
+    if (!hasCompletedRequest) {
+      return const Center(child: Text('Start typing to search'));
+    }
     if (results.isEmpty) {
       return Center(
         child: Padding(
@@ -471,6 +669,83 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
   ];
 }
 
+class _SearchSkeleton extends StatelessWidget {
+  const _SearchSkeleton();
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context)
+        .colorScheme
+        .surfaceContainerHighest
+        .withValues(alpha: 0.75);
+    return ListView.builder(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      itemCount: 7,
+      itemBuilder: (_, __) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  FractionallySizedBox(
+                    widthFactor: 0.78,
+                    child: Container(height: 12, color: color),
+                  ),
+                  const SizedBox(height: 10),
+                  FractionallySizedBox(
+                    widthFactor: 0.48,
+                    child: Container(height: 10, color: color),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SearchError extends StatelessWidget {
+  final String message;
+  final VoidCallback onRetry;
+  const _SearchError({required this.message, required this.onRetry});
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.cloud_off_rounded, size: 42),
+            const SizedBox(height: 12),
+            Text(message, textAlign: TextAlign.center),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Retry'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _BrowseCategory {
   final String name;
   final Color color;
@@ -578,18 +853,10 @@ class _ArtistsGrid extends StatelessWidget {
           child: Column(
             children: [
               ClipOval(
-                child: Image.network(
-                  t.thumbnailUrl,
+                child: TrackArtwork(
+                  url: t.thumbnailUrl,
                   width: 90,
                   height: 90,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Container(
-                    width: 90,
-                    height: 90,
-                    color:
-                        Theme.of(context).colorScheme.surfaceContainerHighest,
-                    child: const Icon(Icons.person, size: 40),
-                  ),
                 ),
               ),
               const SizedBox(height: 10),
@@ -620,17 +887,10 @@ class _ChannelTile extends StatelessWidget {
     return ListTile(
       onTap: onTap,
       leading: ClipOval(
-        child: Image.network(
-          channel.thumbnailUrl,
+        child: TrackArtwork(
+          url: channel.thumbnailUrl,
           width: 44,
           height: 44,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => Container(
-            width: 44,
-            height: 44,
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            child: const Icon(Icons.person, size: 24),
-          ),
         ),
       ),
       title: Text(

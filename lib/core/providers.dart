@@ -5,21 +5,45 @@ import 'package:hive_flutter/hive_flutter.dart';
 import '../data/models/track.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/sources/youtube_source.dart';
-import '../main.dart' show audioHandler;
+import '../main.dart'
+    show
+        audioHandler,
+        dataManagementService,
+        diagnosticService,
+        listeningStatsService,
+        youtubeSource;
 import '../services/audio_handler.dart';
+import '../services/data_management_service.dart';
+import '../services/diagnostic_service.dart';
+import '../services/listening_stats_service.dart';
 import '../services/overlay_service.dart';
+import '../services/playlist_transfer_service.dart';
 import '../services/update_service.dart';
 
 /// Singleton-style providers that hand out the long-lived services.
-final youtubeSourceProvider = Provider<YouTubeSource>((ref) {
-  final source = YouTubeSource();
-  ref.onDispose(source.dispose);
-  return source;
-});
+/// Process-wide YouTube resolver shared with the audio service and deep links.
+/// It owns manifest/URL caches for the whole app, so the provider must not
+/// dispose it when an individual widget/provider scope goes away.
+final youtubeSourceProvider = Provider<YouTubeSource>((ref) => youtubeSource);
 
-final libraryProvider = Provider<LibraryRepository>((ref) => LibraryRepository());
+final libraryProvider =
+    Provider<LibraryRepository>((ref) => LibraryRepository());
 
-final audioHandlerProvider = Provider<MelodyAudioHandler>((ref) => audioHandler);
+final audioHandlerProvider =
+    Provider<MelodyAudioHandler>((ref) => audioHandler);
+
+final listeningStatsServiceProvider =
+    Provider<ListeningStatsService>((ref) => listeningStatsService);
+
+final diagnosticServiceProvider =
+    Provider<DiagnosticService>((ref) => diagnosticService);
+
+final dataManagementServiceProvider =
+    Provider<DataManagementService>((ref) => dataManagementService);
+
+final playlistTransferServiceProvider = Provider<PlaylistTransferService>(
+  (ref) => const PlaylistTransferService(),
+);
 
 final overlayServiceProvider = Provider<OverlayService>(
   (ref) => OverlayService(ref.watch(audioHandlerProvider)),
@@ -179,12 +203,36 @@ class ThemeModeNotifier extends StateNotifier<ThemeMode> {
 class ThemeSeedNotifier extends StateNotifier<int> {
   ThemeSeedNotifier()
       : super(
-          Hive.box('settings').get('themeSeed', defaultValue: 0xFF1DB954) as int,
+          Hive.box('settings').get('themeSeed', defaultValue: 0xFF1DB954)
+              as int,
         );
 
   Future<void> set(int colorValue) async {
     state = colorValue;
     await Hive.box('settings').put('themeSeed', colorValue);
+  }
+}
+
+/// Preferred video quality. `0` means Auto; fixed choices are 360/480/720.
+/// Auto starts at 480p and may move to 720p when the buffered video remains
+/// healthy. Persisted so reopening Now Playing keeps the user's preference.
+final videoQualityProvider = StateNotifierProvider<VideoQualityNotifier, int>(
+  (ref) => VideoQualityNotifier(),
+);
+
+class VideoQualityNotifier extends StateNotifier<int> {
+  VideoQualityNotifier() : super(_load());
+
+  static int _load() {
+    final value = Hive.box('settings')
+        .get('videoPreferredHeight', defaultValue: 0) as int;
+    return const {0, 360, 480, 720}.contains(value) ? value : 0;
+  }
+
+  Future<void> set(int height) async {
+    if (!const {0, 360, 480, 720}.contains(height)) return;
+    state = height;
+    await Hive.box('settings').put('videoPreferredHeight', height);
   }
 }
 
@@ -200,8 +248,8 @@ final flowingGradientProvider =
 
 class FlowingGradientNotifier extends StateNotifier<bool> {
   FlowingGradientNotifier()
-      : super(Hive.box('settings')
-            .get('flowingGradient', defaultValue: false) as bool);
+      : super(Hive.box('settings').get('flowingGradient', defaultValue: false)
+            as bool);
 
   Future<void> set(bool enabled) async {
     state = enabled;

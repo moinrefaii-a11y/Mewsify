@@ -44,6 +44,8 @@ class _MainShellState extends ConsumerState<MainShell>
 
   @override
   void dispose() {
+    _hoistGeneration++;
+    _isForeground = false;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -59,18 +61,19 @@ class _MainShellState extends ConsumerState<MainShell>
   /// repeatedly on some devices).
   String? _lastHoistedId;
   double _hoistedFromSeconds = 0.0;
+  int _hoistGeneration = 0;
+  bool _isForeground = true;
+  Future<void>? _hoistTask;
 
   /// Track the videoId we've pre-warmed on the native audio pipeline
   /// so we don't re-warm on every browser URL change or rebuild.
   String? _warmedForVideoId;
+  String? _warmingForVideoId;
+  int _warmRequest = 0;
 
-  /// Pre-warm the native audio pipeline for the /watch page the
-  /// browser is currently on. Runs while the app is still in the
-  /// foreground so all the async setup (URL resolution, setAudioSource,
-  /// MediaSession registration) is done under normal foreground rules.
-  /// When the user then backgrounds the app, `resumeWarmedHoist` is
-  /// synchronous and doesn't run afoul of Android 14's
-  /// foreground-service-from-background restrictions.
+  /// Resolve the track and native audio URL while the Browse page is still in
+  /// the foreground. Source/player state is committed only if a later
+  /// background handoff resumes this warm successfully.
   Future<void> _maybeWarmForBrowse(String? urlStr) async {
     if (urlStr == null || urlStr.isEmpty) return;
     Uri uri;
@@ -81,24 +84,36 @@ class _MainShellState extends ConsumerState<MainShell>
     }
     final id = _extractVideoId(uri);
     if (id == null) return;
-    if (_warmedForVideoId == id) return;
+    if (_warmedForVideoId == id && _warmingForVideoId == null) return;
+    if (_warmingForVideoId == id) return;
+
+    final request = ++_warmRequest;
     // Never warm if the user has active native playback of a DIFFERENT
-    // track — we'd trample their session.
+    // track — we'd trample their session. Advancing the request first also
+    // prevents an older URL's pending warm from becoming current afterward.
     final currentTrack = ref.read(currentTrackProvider).valueOrNull;
     if (currentTrack != null &&
         currentTrack.sourceVideoId != id &&
         ref.read(audioHandlerProvider).rawPlayer.playing) {
+      _warmingForVideoId = null;
       return;
     }
-    _warmedForVideoId = id;
+
+    _warmingForVideoId = id;
     try {
       final yt = ref.read(youtubeSourceProvider);
       final track = await yt.getTrack(id);
-      await ref.read(audioHandlerProvider).prepareForBackgroundHoist(track);
-      await ref.read(libraryProvider).recordPlay(track);
+      if (request != _warmRequest) return;
+      final warmed =
+          await ref.read(audioHandlerProvider).prepareForBackgroundHoist(track);
+      if (request == _warmRequest && warmed) _warmedForVideoId = id;
     } catch (e) {
       debugPrint('[Shell] warm failed: $e');
-      _warmedForVideoId = null;
+      if (request == _warmRequest && _warmedForVideoId == id) {
+        _warmedForVideoId = null;
+      }
+    } finally {
+      if (request == _warmRequest) _warmingForVideoId = null;
     }
   }
 
@@ -106,13 +121,16 @@ class _MainShellState extends ConsumerState<MainShell>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (kIsWeb) return;
     if (state == AppLifecycleState.resumed) {
-      _maybeReturnToBrowse();
+      _isForeground = true;
+      final generation = _hoistGeneration;
+      unawaited(_maybeReturnToBrowse(generation));
       return;
     }
     if (state != AppLifecycleState.inactive &&
         state != AppLifecycleState.paused) {
       return;
     }
+    _isForeground = false;
     if (_index != _browseTabIndex) return;
     final urlStr = ref.read(browserCurrentUrlProvider);
     if (urlStr == null || urlStr.isEmpty) return;
@@ -125,9 +143,10 @@ class _MainShellState extends ConsumerState<MainShell>
     final id = _extractVideoId(uri);
     if (id == null) return;
     if (_lastHoistedId == id) return;
+    final generation = ++_hoistGeneration;
     _lastHoistedId = id;
     _hoistedFromSeconds = ref.read(browserVideoPositionProvider);
-    _resumeHoist(id, _hoistedFromSeconds);
+    _hoistTask = _resumeHoist(id, _hoistedFromSeconds, generation);
   }
 
   /// Fast path executed on app-going-background: assume the pipeline is
@@ -135,22 +154,46 @@ class _MainShellState extends ConsumerState<MainShell>
   /// at the correct position. Falls back to a full [playWithAutoplay]
   /// only if the warm didn't happen (edge cases: user opens app for
   /// the first time then immediately backgrounds).
-  Future<void> _resumeHoist(String videoId, double fromSeconds) async {
+  Future<void> _resumeHoist(
+    String videoId,
+    double fromSeconds,
+    int generation,
+  ) async {
     final handler = ref.read(audioHandlerProvider);
     final startAt = Duration(milliseconds: (fromSeconds * 1000).round());
     try {
+      var started = false;
       if (_warmedForVideoId == videoId) {
-        // Fast path: just play the pre-warmed source.
-        await handler.resumeWarmedHoist(startAt: startAt);
-      } else {
-        // Slow path: user backgrounded before we finished warming.
+        started = await handler.resumeWarmedHoist(
+          videoId: videoId,
+          startAt: startAt,
+        );
+        if (generation != _hoistGeneration) return;
+        if (started) {
+          final track = handler.currentTrack;
+          if (track != null && track.sourceVideoId == videoId) {
+            await ref.read(libraryProvider).recordPlay(track);
+          }
+        }
+      }
+
+      if (!started) {
+        // Slow path: warming was unavailable, failed, or was superseded.
         final yt = ref.read(youtubeSourceProvider);
         final track = await yt.getTrack(videoId);
+        if (generation != _hoistGeneration || _isForeground) return;
         await handler.playWithAutoplay(track);
+        if (generation != _hoistGeneration) return;
         if (startAt > Duration.zero) await handler.seek(startAt);
-        await ref.read(libraryProvider).recordPlay(track);
+        started = await _waitForNativePlayback(videoId);
+        if (generation != _hoistGeneration) return;
+        if (started) await ref.read(libraryProvider).recordPlay(track);
       }
-      if (mounted) {
+
+      if (started &&
+          generation == _hoistGeneration &&
+          !_isForeground &&
+          mounted) {
         final title = handler.currentTrack?.title ?? 'this video';
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
@@ -167,15 +210,46 @@ class _MainShellState extends ConsumerState<MainShell>
     }
   }
 
+  Future<bool> _waitForNativePlayback(String videoId) async {
+    final handler = ref.read(audioHandlerProvider);
+    bool isExpectedTrackPlaying() =>
+        handler.rawPlayer.playing &&
+        handler.currentTrack?.sourceVideoId == videoId;
+
+    if (isExpectedTrackPlaying()) return true;
+    try {
+      await handler.playingStream
+          .firstWhere((playing) => playing)
+          .timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      return false;
+    }
+    return isExpectedTrackPlaying();
+  }
+
   /// Called on resume. If we hoisted a WebView video into native audio
   /// while the app was away and the user came back to the Browse tab,
   /// hand playback back to the WebView so their visual experience is
   /// uninterrupted. We seek the WebView video to native audio's
   /// current second, tell it to play, then pause native audio.
-  Future<void> _maybeReturnToBrowse() async {
+  Future<void> _maybeReturnToBrowse(int generation) async {
     final hoistedId = _lastHoistedId;
-    _lastHoistedId = null; // allow another hoist next background
     if (hoistedId == null) return;
+
+    // A foreground transition can arrive while the native handoff is still
+    // resolving. Wait for that exact handoff before deciding whether audio
+    // needs to be returned, otherwise it can commit after an early no-op.
+    final pendingHoist = _hoistTask;
+    if (pendingHoist != null) await pendingHoist;
+    if (!mounted ||
+        !_isForeground ||
+        generation != _hoistGeneration ||
+        _lastHoistedId != hoistedId) {
+      return;
+    }
+
+    _lastHoistedId = null; // allow another hoist next background
+    _hoistTask = null;
     if (_index != _browseTabIndex) return;
     final handler = ref.read(audioHandlerProvider);
     final current = handler.currentTrack;
@@ -192,6 +266,12 @@ class _MainShellState extends ConsumerState<MainShell>
     // Small delay so the WebView has a beat to start decoding before
     // we cut native audio — avoids an audible gap.
     await Future.delayed(const Duration(milliseconds: 300));
+    if (!mounted ||
+        !_isForeground ||
+        generation != _hoistGeneration ||
+        _index != _browseTabIndex) {
+      return;
+    }
     try {
       await handler.pause();
     } catch (_) {}

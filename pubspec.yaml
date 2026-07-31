@@ -91,6 +91,10 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/
+  # GPU fragment shader for the premium flowing-gradient player
+  # background — renders in one pass, no runtime blur.
+  shaders:
+    - shaders/flowing_gradient.frag
 
 flutter_launcher_icons:
   android: "ic_launcher"

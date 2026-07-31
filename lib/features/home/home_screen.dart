@@ -515,6 +515,9 @@ class _ArtistAvatar extends ConsumerWidget {
                   : Image.network(
                       url,
                       fit: BoxFit.cover,
+                      // Cap decode — artist avatar, never shown large.
+                      cacheWidth: 264,
+                      cacheHeight: 264,
                       errorBuilder: (_, __, ___) => Icon(Icons.person,
                           size: 44,
                           color: scheme.onSurface.withValues(alpha: 0.4)),

@@ -16,15 +16,21 @@ class Playlist extends HiveObject {
   List<Track> tracks;
   @HiveField(3)
   final DateTime createdAt;
+  @HiveField(4)
+  String? customCoverUrl;
 
   Playlist({
     required this.id,
     required this.name,
     required this.tracks,
     required this.createdAt,
+    this.customCoverUrl,
   });
 
-  /// First track's thumbnail makes a good cover image; we let the UI
-  /// decide what to show when the playlist is empty.
-  String? get coverUrl => tracks.isNotEmpty ? tracks.first.thumbnailUrl : null;
+  /// A chosen cover takes precedence over the automatic first-track artwork.
+  String? get coverUrl {
+    final custom = customCoverUrl?.trim();
+    if (custom != null && custom.isNotEmpty) return custom;
+    return tracks.isNotEmpty ? tracks.first.thumbnailUrl : null;
+  }
 }

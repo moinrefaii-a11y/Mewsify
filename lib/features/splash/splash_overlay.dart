@@ -39,15 +39,15 @@ class _SplashOverlayState extends State<SplashOverlay>
       weight: 55,
     ),
     TweenSequenceItem(
-      tween: Tween(begin: 1.06, end: 1.0)
-          .chain(CurveTween(curve: Curves.easeOut)),
+      tween:
+          Tween(begin: 1.06, end: 1.0).chain(CurveTween(curve: Curves.easeOut)),
       weight: 25,
     ),
     TweenSequenceItem(tween: ConstantTween(1.0), weight: 100),
   ]).animate(_c);
 
-  late final Animation<double> _appear =
-      CurvedAnimation(parent: _c, curve: const Interval(0.0, 0.30, curve: Curves.easeOut));
+  late final Animation<double> _appear = CurvedAnimation(
+      parent: _c, curve: const Interval(0.0, 0.30, curve: Curves.easeOut));
   late final Animation<double> _wordFade =
       CurvedAnimation(parent: _c, curve: const Interval(0.16, 0.34));
   late final Animation<double> _wordRise = Tween<double>(begin: 20, end: 0)
@@ -61,13 +61,44 @@ class _SplashOverlayState extends State<SplashOverlay>
           parent: _c, curve: const Interval(0.84, 1.0, curve: Curves.easeIn)));
 
   bool _done = false;
+  bool _motionPreferenceKnown = false;
+  bool _nativeSplashRemoved = false;
+  bool _animationStarted = false;
+  bool _reduceMotion = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       FlutterNativeSplash.remove();
+      if (!mounted) return;
+      _nativeSplashRemoved = true;
+      _startAfterNativeHandoff();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ??
+        WidgetsBinding.instance.platformDispatcher.accessibilityFeatures
+            .disableAnimations;
+    _motionPreferenceKnown = true;
+    _startAfterNativeHandoff();
+  }
+
+  void _startAfterNativeHandoff() {
+    if (!_nativeSplashRemoved ||
+        !_motionPreferenceKnown ||
+        _animationStarted ||
+        _done) {
+      return;
+    }
+    _animationStarted = true;
+    if (_reduceMotion) {
+      setState(() => _done = true);
+      return;
+    }
     _c.forward().whenComplete(() {
       if (mounted) setState(() => _done = true);
     });
@@ -86,9 +117,9 @@ class _SplashOverlayState extends State<SplashOverlay>
       children: [
         widget.child,
         Positioned.fill(
-          child: FadeTransition(
-            opacity: _fadeOut,
-            child: IgnorePointer(
+          child: AbsorbPointer(
+            child: FadeTransition(
+              opacity: _fadeOut,
               child: RepaintBoundary(
                 // Material ancestor gives Text a proper style context —
                 // without it the labels render with the yellow debug
@@ -96,93 +127,93 @@ class _SplashOverlayState extends State<SplashOverlay>
                 child: Material(
                   color: const Color(0xFF050707),
                   child: DecoratedBox(
-                  decoration: const BoxDecoration(
-                    gradient: RadialGradient(
-                      center: Alignment(0, -0.1),
-                      radius: 1.3,
-                      colors: [Color(0xFF14201B), Color(0xFF050707)],
+                    decoration: const BoxDecoration(
+                      gradient: RadialGradient(
+                        center: Alignment(0, -0.1),
+                        radius: 1.3,
+                        colors: [Color(0xFF14201B), Color(0xFF050707)],
+                      ),
                     ),
-                  ),
-                  child: SizedBox.expand(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Spacer(flex: 3),
-                        // Visualizer + logo.
-                        SizedBox(
-                          width: 260,
-                          height: 260,
-                          child: AnimatedBuilder(
-                            animation: _c,
-                            builder: (context, child) {
-                              return Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  CustomPaint(
-                                    size: const Size(260, 260),
-                                    painter: _VisualizerPainter(
-                                      phase: _c.value,
-                                      appear: _appear.value,
+                    child: SizedBox.expand(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Spacer(flex: 3),
+                          // Visualizer + logo.
+                          SizedBox(
+                            width: 260,
+                            height: 260,
+                            child: AnimatedBuilder(
+                              animation: _c,
+                              builder: (context, child) {
+                                return Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    CustomPaint(
+                                      size: const Size(260, 260),
+                                      painter: _VisualizerPainter(
+                                        phase: _c.value,
+                                        appear: _appear.value,
+                                      ),
                                     ),
-                                  ),
-                                  Transform.scale(
-                                    scale: _discScale.value,
-                                    child: child,
-                                  ),
-                                ],
-                              );
-                            },
-                            child: _LogoDisc(),
+                                    Transform.scale(
+                                      scale: _discScale.value,
+                                      child: child,
+                                    ),
+                                  ],
+                                );
+                              },
+                              child: _LogoDisc(),
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 30),
-                        AnimatedBuilder(
-                          animation: _c,
-                          builder: (_, __) => Opacity(
-                            opacity: _wordFade.value,
-                            child: Transform.translate(
-                              offset: Offset(0, _wordRise.value),
-                              child: const Text(
-                                'MewSify',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 36,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: -0.5,
+                          const SizedBox(height: 30),
+                          AnimatedBuilder(
+                            animation: _c,
+                            builder: (_, __) => Opacity(
+                              opacity: _wordFade.value,
+                              child: Transform.translate(
+                                offset: Offset(0, _wordRise.value),
+                                child: const Text(
+                                  'MewSify',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 36,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: -0.5,
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                        const SizedBox(height: 10),
-                        AnimatedBuilder(
-                          animation: _c,
-                          builder: (_, __) => Opacity(
-                            opacity: _tagFade.value,
-                            child: const Text(
-                              'YOUR MUSIC · YOUR VIBE',
-                              style: TextStyle(
-                                color: Color(0x80FFFFFF),
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 3.2,
+                          const SizedBox(height: 10),
+                          AnimatedBuilder(
+                            animation: _c,
+                            builder: (_, __) => Opacity(
+                              opacity: _tagFade.value,
+                              child: const Text(
+                                'YOUR MUSIC · YOUR VIBE',
+                                style: TextStyle(
+                                  color: Color(0x80FFFFFF),
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 3.2,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        const Spacer(flex: 3),
-                        AnimatedBuilder(
-                          animation: _c,
-                          builder: (_, __) => Opacity(
-                            opacity: _tagFade.value * 0.9,
-                            child: const _Credit(),
+                          const Spacer(flex: 3),
+                          AnimatedBuilder(
+                            animation: _c,
+                            builder: (_, __) => Opacity(
+                              opacity: _tagFade.value * 0.9,
+                              child: const _Credit(),
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 44),
-                      ],
+                          const SizedBox(height: 44),
+                        ],
+                      ),
                     ),
                   ),
-                ),
                 ),
               ),
             ),

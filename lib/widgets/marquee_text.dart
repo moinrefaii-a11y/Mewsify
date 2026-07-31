@@ -100,11 +100,16 @@ class _MarqueeTextState extends State<MarqueeText>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_ctrl == null) _maybeStart();
     });
-    return SingleChildScrollView(
-      controller: _scroll,
-      scrollDirection: Axis.horizontal,
-      physics: const NeverScrollableScrollPhysics(),
-      child: Text(widget.text, maxLines: 1, style: widget.style),
+    // RepaintBoundary isolates the per-frame scroll repaint so it doesn't
+    // invalidate the surrounding title/artist subtree every tick while a
+    // long title marches across the Now Playing screen.
+    return RepaintBoundary(
+      child: SingleChildScrollView(
+        controller: _scroll,
+        scrollDirection: Axis.horizontal,
+        physics: const NeverScrollableScrollPhysics(),
+        child: Text(widget.text, maxLines: 1, style: widget.style),
+      ),
     );
   }
 }

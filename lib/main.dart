@@ -1,21 +1,66 @@
+import 'dart:async';
+import 'dart:ui';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_flutter/hive_flutter.dart';
-
-import 'dart:async';
-
-import 'package:flutter_native_splash/flutter_native_splash.dart';
 
 import 'app.dart';
 import 'data/models/playlist.dart';
 import 'data/models/track.dart';
 import 'data/sources/youtube_source.dart';
 import 'services/audio_handler.dart';
+import 'services/data_management_service.dart';
 import 'services/deep_link_service.dart';
+import 'services/diagnostic_service.dart';
+import 'services/listening_stats_service.dart';
 
 late MelodyAudioHandler audioHandler;
+late final YouTubeSource youtubeSource;
 late final DeepLinkService deepLinkService;
+late final ListeningStatsService listeningStatsService;
+late final DiagnosticService diagnosticService;
+late final DataManagementService dataManagementService;
+late final StreamSubscription<String?> playerDiagnosticSubscription;
+late final AppLifecycleListener appLifecycleListener;
+
+void _recordDiagnostic(Future<void> operation) {
+  unawaited(operation.catchError((Object _) {}));
+}
+
+void _flushListeningStatsBestEffort() {
+  _recordDiagnostic(listeningStatsService.flush());
+}
+
+void _installDiagnosticHooks() {
+  final previousFlutterHandler = FlutterError.onError;
+  FlutterError.onError = (details) {
+    _recordDiagnostic(
+      diagnosticService.error(
+        'Unhandled Flutter framework error',
+        source: 'flutter',
+        error: details.exception,
+        stackTrace: details.stack,
+      ),
+    );
+    previousFlutterHandler?.call(details);
+  };
+
+  final previousPlatformHandler = PlatformDispatcher.instance.onError;
+  PlatformDispatcher.instance.onError = (error, stackTrace) {
+    _recordDiagnostic(
+      diagnosticService.error(
+        'Unhandled asynchronous application error',
+        source: 'platform',
+        error: error,
+        stackTrace: stackTrace,
+      ),
+    );
+    return previousPlatformHandler?.call(error, stackTrace) ?? false;
+  };
+}
 
 Future<void> main() async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
@@ -23,7 +68,7 @@ Future<void> main() async {
   // Released in lib/features/splash/splash_overlay.dart's first frame.
   FlutterNativeSplash.preserve(widgetsBinding: binding);
 
-  // Local storage for library, history, downloads.
+  // Local storage for library, history, downloads and local-only insights.
   await Hive.initFlutter();
   Hive.registerAdapter(TrackAdapter());
   Hive.registerAdapter(PlaylistAdapter());
@@ -32,13 +77,25 @@ Future<void> main() async {
   await Hive.openBox<Track>('queue');
   await Hive.openBox<Playlist>('playlists');
   await Hive.openBox<String>('recent_searches');
-  await Hive.openBox('settings');
+  await Hive.openBox<dynamic>('settings');
+  await Hive.openBox<dynamic>('listening_stats');
+  await Hive.openBox<dynamic>('lyrics_cache');
+  await Hive.openBox<dynamic>('diagnostics');
+
+  diagnosticService = DiagnosticService.fromOpenBox();
+  dataManagementService = DataManagementService();
+  _installDiagnosticHooks();
+
+  /// Shared resolver/cache for audio, video, search and deep links. A
+  /// single instance prevents each feature from repeating YouTube's
+  /// multi-client manifest fallback for the same track.
+  youtubeSource = YouTubeSource();
 
   // Background audio service. This sets up the foreground service on Android
   // and the audio session on iOS so playback survives backgrounding and
   // surfaces on the lock screen / notification shade.
   audioHandler = await AudioService.init(
-    builder: () => MelodyAudioHandler(),
+    builder: () => MelodyAudioHandler(youtubeSource),
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'com.mewsify.audio',
       androidNotificationChannelName: 'MewSify Playback',
@@ -49,8 +106,28 @@ Future<void> main() async {
   );
   await audioHandler.ready;
 
+  // Observe playback for the full process lifetime so listening before the
+  // profile screen opens is still counted accurately.
+  listeningStatsService = ListeningStatsService(audioHandler);
+  // Retain this listener for the process lifetime. Lifecycle flushes commit
+  // statistics only; they never dispose or pause the background audio service.
+  appLifecycleListener = AppLifecycleListener(
+    onPause: _flushListeningStatsBestEffort,
+    onDetach: _flushListeningStatsBestEffort,
+  );
+  playerDiagnosticSubscription = audioHandler.errorEvents.listen((message) {
+    if (message == null || message.trim().isEmpty) return;
+    _recordDiagnostic(
+      diagnosticService.warning(
+        'Playback operation reported an error',
+        source: 'audio',
+        error: message,
+      ),
+    );
+  });
+
   // Keep ownership of the listener for the lifetime of the process.
-  deepLinkService = DeepLinkService(audioHandler, YouTubeSource());
+  deepLinkService = DeepLinkService(audioHandler, youtubeSource);
   unawaited(deepLinkService.start());
 
   runApp(const ProviderScope(child: MelodyApp()));

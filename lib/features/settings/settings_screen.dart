@@ -7,6 +7,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
 import '../player/sleep_timer_sheet.dart';
+import 'data_management_screen.dart';
 
 bool get _isAndroid =>
     !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -81,10 +82,13 @@ class SettingsScreen extends ConsumerWidget {
             ),
 
           const Divider(),
-          const _SectionLabel('Library'),
+          const _SectionLabel('Library & data'),
           ListTile(
             leading: const Icon(Icons.history),
-            title: const Text('Clear listening history'),
+            title: const Text('Clear Recently Played'),
+            subtitle: const Text(
+              'Removes only the tracks shown in listening history',
+            ),
             onTap: () async {
               final confirm = await showDialog<bool>(
                 context: context,
@@ -111,6 +115,25 @@ class SettingsScreen extends ConsumerWidget {
                 }
               }
             },
+          ),
+          ListTile(
+            leading: const Icon(Icons.storage_rounded),
+            title: const Text('Storage & diagnostics'),
+            subtitle: const Text(
+              'Manage artwork, lyrics, searches, stats and local logs',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => DataManagementScreen(
+                  dataManagementService:
+                      ref.read(dataManagementServiceProvider),
+                  diagnosticService: ref.read(diagnosticServiceProvider),
+                  listeningStatsService:
+                      ref.read(listeningStatsServiceProvider),
+                ),
+              ),
+            ),
           ),
 
           const Divider(),
@@ -232,32 +255,58 @@ class _AccentColorRow extends ConsumerWidget {
             runSpacing: 12,
             children: MelodyTheme.seedPalette.map((seed) {
               final isSelected = selected == seed.color.toARGB32();
-              return GestureDetector(
-                onTap: () => ref
-                    .read(themeSeedProvider.notifier)
-                    .set(seed.color.toARGB32()),
-                child: Container(
-                  width: 40,
-                  height: 40,
-                  decoration: BoxDecoration(
-                    color: seed.color,
-                    shape: BoxShape.circle,
-                    border: isSelected
-                        ? Border.all(
-                            color: Theme.of(context).colorScheme.onSurface,
-                            width: 3,
-                          )
-                        : null,
-                    boxShadow: const [
-                      BoxShadow(
-                          color: Colors.black26,
-                          blurRadius: 4,
-                          offset: Offset(0, 2)),
-                    ],
+              final label = '${seed.name} accent color';
+              void select() => ref
+                  .read(themeSeedProvider.notifier)
+                  .set(seed.color.toARGB32());
+              return Tooltip(
+                message: label,
+                excludeFromSemantics: true,
+                child: Semantics(
+                  button: true,
+                  selected: isSelected,
+                  label: label,
+                  onTap: select,
+                  excludeSemantics: true,
+                  child: SizedBox.square(
+                    dimension: 48,
+                    child: InkResponse(
+                      onTap: select,
+                      radius: 24,
+                      customBorder: const CircleBorder(),
+                      child: Center(
+                        child: Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: seed.color,
+                            shape: BoxShape.circle,
+                            border: isSelected
+                                ? Border.all(
+                                    color:
+                                        Theme.of(context).colorScheme.onSurface,
+                                    width: 3,
+                                  )
+                                : null,
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black26,
+                                blurRadius: 4,
+                                offset: Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: isSelected
+                              ? const Icon(
+                                  Icons.check,
+                                  color: Colors.white,
+                                  size: 22,
+                                )
+                              : null,
+                        ),
+                      ),
+                    ),
                   ),
-                  child: isSelected
-                      ? const Icon(Icons.check, color: Colors.white, size: 22)
-                      : null,
                 ),
               );
             }).toList(),
@@ -300,8 +349,8 @@ class _FlowingGradientTile extends ConsumerWidget {
           ),
         ],
       ),
-      subtitle: const Text(
-          'Living album-art color that drifts behind Now Playing'),
+      subtitle:
+          const Text('Living album-art color that drifts behind Now Playing'),
       value: enabled,
       onChanged: (v) => ref.read(flowingGradientProvider.notifier).set(v),
     );

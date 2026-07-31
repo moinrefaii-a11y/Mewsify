@@ -84,6 +84,10 @@ class MiniPlayer extends ConsumerWidget {
                             width: 44,
                             height: 44,
                             fit: BoxFit.cover,
+                            // 44px tile → cap decode at 132px (≈3× DPR) so
+                            // we don't rasterize a full-res JPEG here.
+                            memCacheWidth: 132,
+                            memCacheHeight: 132,
                             errorWidget: (_, __, ___) => const Icon(Icons.music_note),
                           ),
                         ),

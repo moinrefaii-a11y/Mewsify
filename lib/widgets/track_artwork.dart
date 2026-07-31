@@ -78,11 +78,28 @@ class _TrackArtworkState extends State<TrackArtwork> {
   @override
   Widget build(BuildContext context) {
     final url = _candidates[_index];
+    // Cap the DECODE resolution so we never rasterize a 1280×720 JPEG into
+    // memory for a 52px tile. This is the single biggest scroll-jank /
+    // memory win: the source URL variant already picks a small file, but
+    // without a memCache cap the decoder still expands it to full res.
+    //   - list/carousel tiles: cap at ~360px (mqdefault is 320 wide).
+    //   - the full player art: cap at the device's physical width so a
+    //     big square stays crisp but never over-decodes.
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final int memCacheWidth;
+    if (widget.width != null) {
+      memCacheWidth = (widget.width! * dpr).round();
+    } else if (widget.highRes) {
+      memCacheWidth = MediaQuery.sizeOf(context).width.round();
+    } else {
+      memCacheWidth = 360;
+    }
     final image = CachedNetworkImage(
       imageUrl: url,
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
+      memCacheWidth: memCacheWidth,
       fadeInDuration: const Duration(milliseconds: 200),
       fadeOutDuration: const Duration(milliseconds: 100),
       placeholder: (_, __) => Container(

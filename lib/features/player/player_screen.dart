@@ -17,6 +17,7 @@ import '../../widgets/marquee_text.dart';
 import '../../widgets/pressable.dart';
 import '../../widgets/track_artwork.dart';
 import 'crossfade_sheet.dart';
+import 'lyrics_sheet.dart';
 import 'queue_sheet.dart';
 import 'sleep_timer_sheet.dart';
 import 'video_view.dart';
@@ -48,7 +49,9 @@ class PlayerScreen extends ConsumerWidget {
         loading: () => const Center(child: CircularProgressIndicator()),
         error: (e, _) => Center(child: Text('$e')),
         data: (track) {
-          if (track == null) return const Center(child: Text('Nothing playing'));
+          if (track == null) {
+            return const Center(child: Text('Nothing playing'));
+          }
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -57,7 +60,8 @@ class PlayerScreen extends ConsumerWidget {
               _BlurredBackdrop(url: track.thumbnailUrl),
               SafeArea(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
                   child: Column(
                     children: [
                       _Header(
@@ -136,7 +140,9 @@ class PlayerScreen extends ConsumerWidget {
               leading: const Icon(Icons.queue_music),
               title: const Text('Add to queue'),
               onTap: () async {
-                await ref.read(audioHandlerProvider).addQueueItem(track.toMediaItem());
+                await ref
+                    .read(audioHandlerProvider)
+                    .addQueueItem(track.toMediaItem());
                 if (context.mounted) Navigator.pop(context);
               },
             ),
@@ -263,12 +269,22 @@ class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
                     ),
                   );
                 },
-                child: ImageFiltered(
-                  imageFilter: ui.ImageFilter.blur(sigmaX: 40, sigmaY: 40),
-                  child: CachedNetworkImage(
-                    imageUrl: widget.url,
-                    fit: BoxFit.cover,
-                    errorWidget: (_, __, ___) => const SizedBox.shrink(),
+                // RepaintBoundary is the key perf move here: it forces
+                // Impeller to rasterize the expensive 40-sigma blur ONCE
+                // into a cached texture. The drifting Transform above then
+                // just pans/zooms that cached texture each frame (a cheap
+                // GPU op) instead of recomputing a full-screen Gaussian
+                // blur every frame — full visual quality, near-zero cost.
+                child: RepaintBoundary(
+                  child: ImageFiltered(
+                    imageFilter: ui.ImageFilter.blur(sigmaX: 40, sigmaY: 40),
+                    child: CachedNetworkImage(
+                      imageUrl: widget.url,
+                      fit: BoxFit.cover,
+                      // The blur destroys detail anyway — decode small.
+                      memCacheWidth: 320,
+                      errorWidget: (_, __, ___) => const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               ),
@@ -337,7 +353,8 @@ class _Header extends StatelessWidget {
         const Spacer(),
         const Text(
           'NOW PLAYING',
-          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.4),
+          style: TextStyle(
+              fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 1.4),
         ),
         const Spacer(),
         // Video / photo mode toggle, like YMusic
@@ -386,8 +403,10 @@ class _ArtworkState extends ConsumerState<_Artwork> {
       onHorizontalDragEnd: (details) {
         final v = details.primaryVelocity ?? 0;
         if (_dragDx < -_skipDistance || v < -_flickVelocity) {
+          HapticFeedback.selectionClick();
           handler.skipToNext();
         } else if (_dragDx > _skipDistance || v > _flickVelocity) {
+          HapticFeedback.selectionClick();
           handler.skipToPrevious();
         }
         setState(() => _dragDx = 0);
@@ -482,7 +501,10 @@ class _TitleBlock extends ConsumerWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 14,
-                        color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                        color: Theme.of(context)
+                            .colorScheme
+                            .onSurface
+                            .withValues(alpha: 0.65),
                       ),
                     ),
                   ],
@@ -557,7 +579,8 @@ class _ScrubberState extends ConsumerState<_Scrubber> {
     final track = ref.watch(currentTrackProvider).valueOrNull;
     Color? accent;
     if (track != null && track.thumbnailUrl.isNotEmpty) {
-      final pal = ref.watch(playerAccentProvider(track.thumbnailUrl)).valueOrNull;
+      final pal =
+          ref.watch(playerAccentProvider(track.thumbnailUrl)).valueOrNull;
       if (pal != null) {
         final c = pal.primary;
         final lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
@@ -578,7 +601,8 @@ class _ScrubberState extends ConsumerState<_Scrubber> {
             value: value,
             onChanged: (v) => setState(() => _dragValue = v),
             onChangeEnd: (v) {
-              final target = Duration(milliseconds: (v * dur.inMilliseconds).round());
+              final target =
+                  Duration(milliseconds: (v * dur.inMilliseconds).round());
               onSeek(target);
               // Hold the drag value briefly so the thumb doesn't snap
               // back before the player reports the new position.
@@ -638,15 +662,18 @@ class _TransportState extends ConsumerState<_Transport>
     final playing = ref.watch(progressProvider).valueOrNull?.playing ?? false;
     // Drive the play↔pause morph without a didUpdateWidget hop — sync the
     // controller to the latest playing state each build.
-    if (playing && _playAnim.status != AnimationStatus.forward &&
+    if (playing &&
+        _playAnim.status != AnimationStatus.forward &&
         _playAnim.value != 1.0) {
       _playAnim.forward();
-    } else if (!playing && _playAnim.status != AnimationStatus.reverse &&
+    } else if (!playing &&
+        _playAnim.status != AnimationStatus.reverse &&
         _playAnim.value != 0.0) {
       _playAnim.reverse();
     }
     final shuffle = ref.watch(shuffleModeProvider).valueOrNull ?? false;
-    final repeat = ref.watch(repeatModeProvider).valueOrNull ?? PlaybackRepeat.off;
+    final repeat =
+        ref.watch(repeatModeProvider).valueOrNull ?? PlaybackRepeat.off;
 
     // Color-adaptive accent: the big play button tints to the artwork's
     // dominant color (Spotify signature). Falls back to theme primary.
@@ -670,13 +697,22 @@ class _TransportState extends ConsumerState<_Transport>
             widget.handler.toggleShuffle();
           },
         ),
-        IconButton(
-          iconSize: 36,
-          icon: const Icon(Icons.skip_previous),
-          onPressed: () {
-            HapticFeedback.lightImpact();
-            widget.handler.skipToPrevious();
-          },
+        Semantics(
+          button: true,
+          label: 'Previous track',
+          hint: 'Long press to rewind 10 seconds',
+          child: GestureDetector(
+            onLongPress: () => _seekRelative(const Duration(seconds: -10)),
+            child: IconButton(
+              tooltip: 'Previous · hold to rewind 10 seconds',
+              iconSize: 36,
+              icon: const Icon(Icons.skip_previous),
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                widget.handler.skipToPrevious();
+              },
+            ),
+          ),
         ),
         Pressable(
           scale: 0.9,
@@ -706,13 +742,22 @@ class _TransportState extends ConsumerState<_Transport>
             ),
           ),
         ),
-        IconButton(
-          iconSize: 36,
-          icon: const Icon(Icons.skip_next),
-          onPressed: () {
-            HapticFeedback.lightImpact();
-            widget.handler.skipToNext();
-          },
+        Semantics(
+          button: true,
+          label: 'Next track',
+          hint: 'Long press to forward 10 seconds',
+          child: GestureDetector(
+            onLongPress: () => _seekRelative(const Duration(seconds: 10)),
+            child: IconButton(
+              tooltip: 'Next · hold to forward 10 seconds',
+              iconSize: 36,
+              icon: const Icon(Icons.skip_next),
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                widget.handler.skipToNext();
+              },
+            ),
+          ),
         ),
         IconButton(
           iconSize: 24,
@@ -727,6 +772,15 @@ class _TransportState extends ConsumerState<_Transport>
     );
   }
 
+  Future<void> _seekRelative(Duration delta) async {
+    HapticFeedback.mediumImpact();
+    final player = widget.handler.rawPlayer;
+    final maxMs = player.duration?.inMilliseconds ?? 1 << 53;
+    final targetMs =
+        (player.position + delta).inMilliseconds.clamp(0, maxMs).toInt();
+    await widget.handler.seek(Duration(milliseconds: targetMs));
+  }
+
   /// Nudge very dark / very light palette colors toward something with
   /// enough contrast against the dark player to be a usable button.
   Color _readableAccent(Color? c, Color fallback) {
@@ -739,8 +793,7 @@ class _TransportState extends ConsumerState<_Transport>
     return c;
   }
 
-  bool _isLight(Color c) =>
-      (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.65;
+  bool _isLight(Color c) => (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) > 0.65;
 
   IconData _repeatIcon(PlaybackRepeat m) {
     switch (m) {
@@ -761,33 +814,48 @@ class _ExtrasRow extends ConsumerWidget {
     final scheme = Theme.of(context).colorScheme;
     final timer = ref.watch(sleepTimerProvider).valueOrNull;
     return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceAround,
       children: [
-        _ExtraButton(
-          icon: Icons.timer_outlined,
-          label: timer != null ? 'On' : 'Sleep',
-          active: timer != null,
-          onTap: () => showModalBottomSheet(
-            context: context,
-            builder: (_) => const SleepTimerSheet(),
+        Expanded(
+          child: _ExtraButton(
+            icon: Icons.timer_outlined,
+            label: timer != null ? 'On' : 'Sleep',
+            active: timer != null,
+            onTap: () => showModalBottomSheet(
+              context: context,
+              builder: (_) => const SleepTimerSheet(),
+            ),
           ),
         ),
-        // Crossfade — quick access from the player itself. Previously
-        // this was buried in Profile → App settings, hence the "where
-        // is it?" confusion.
-        _ExtraButton(
-          icon: Icons.multitrack_audio,
-          label: 'Crossfade',
-          onTap: () => CrossfadeSheet.show(context),
+        Expanded(
+          child: _ExtraButton(
+            icon: Icons.multitrack_audio,
+            label: 'Crossfade',
+            onTap: () => CrossfadeSheet.show(context),
+          ),
         ),
-        _ExtraButton(
-          icon: Icons.queue_music_outlined,
-          label: 'Queue',
-          onTap: () => showModalBottomSheet(
-            context: context,
-            isScrollControlled: true,
-            backgroundColor: scheme.surface,
-            builder: (_) => const QueueSheet(),
+        Expanded(
+          child: _ExtraButton(
+            icon: Icons.lyrics_outlined,
+            label: 'Lyrics',
+            onTap: () => showModalBottomSheet<void>(
+              context: context,
+              isScrollControlled: true,
+              useSafeArea: true,
+              backgroundColor: Colors.transparent,
+              builder: (_) => const LyricsSheet(),
+            ),
+          ),
+        ),
+        Expanded(
+          child: _ExtraButton(
+            icon: Icons.queue_music_outlined,
+            label: 'Queue',
+            onTap: () => showModalBottomSheet(
+              context: context,
+              isScrollControlled: true,
+              backgroundColor: scheme.surface,
+              builder: (_) => const QueueSheet(),
+            ),
           ),
         ),
       ],
@@ -810,24 +878,39 @@ class _ExtraButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final color = active ? Theme.of(context).colorScheme.primary : null;
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, color: color),
-            const SizedBox(height: 2),
-            Text(label, style: TextStyle(fontSize: 11, color: color)),
-          ],
+    return Semantics(
+      button: true,
+      label: '$label player control',
+      child: Tooltip(
+        message: label,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56, minWidth: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, color: color),
+                  const SizedBox(height: 2),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.fade,
+                    softWrap: false,
+                    style: TextStyle(fontSize: 10.5, color: color),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 }
-
 
 /// "Up next" preview row at the bottom of the Now Playing screen.
 /// Shows the next 3 tracks in the queue with the artwork + title;
@@ -883,14 +966,20 @@ class _UpNextPeek extends ConsumerWidget {
                   '· ${queue.length - current - 1}',
                   style: TextStyle(
                     fontSize: 11,
-                    color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+                    color: Theme.of(context)
+                        .colorScheme
+                        .onSurface
+                        .withValues(alpha: 0.6),
                   ),
                 ),
                 const Spacer(),
                 Icon(
                   Icons.expand_less,
                   size: 18,
-                  color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+                  color: Theme.of(context)
+                      .colorScheme
+                      .onSurface
+                      .withValues(alpha: 0.6),
                 ),
               ],
             ),
@@ -922,6 +1011,9 @@ class _UpNextPeek extends ConsumerWidget {
                           width: 44,
                           height: 44,
                           fit: BoxFit.cover,
+                          // 44px up-next thumb → cap decode at 132px.
+                          memCacheWidth: 132,
+                          memCacheHeight: 132,
                           errorWidget: (_, __, ___) => Container(
                             width: 44,
                             height: 44,
@@ -951,7 +1043,10 @@ class _UpNextPeek extends ConsumerWidget {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 10,
-                                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurface
+                                    .withValues(alpha: 0.65),
                               ),
                             ),
                           ],

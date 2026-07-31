@@ -63,9 +63,11 @@ List<Track> restoreOrder(List<Track> saved, List<Track> current) {
 ///     handles gapless if the audio itself starts quietly)
 class MelodyAudioHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
-  MelodyAudioHandler() {
+  MelodyAudioHandler(this._yt) {
     ready = _init();
   }
+
+  final YouTubeSource _yt;
 
   /// Completes when the player and persisted queue are initialized.
   late final Future<void> ready;
@@ -104,8 +106,6 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// Index within the full logical queue that's currently playing.
   int _currentIndex = 0;
 
-  final YouTubeSource _yt = YouTubeSource();
-
   // Reactive state surfaced to the UI.
   final BehaviorSubject<bool> shuffleMode = BehaviorSubject.seeded(false);
   final BehaviorSubject<PlaybackRepeat> repeatMode =
@@ -122,25 +122,27 @@ class MelodyAudioHandler extends BaseAudioHandler
   Timer? _sleepTimerTask;
   Timer? _crossfadeWatchdog;
   bool _crossfading = false;
-  bool _resolvingNext = false;
 
-  /// Monotonic token for playback-initiation requests. Every call to
-  /// [setQueue] / [playWithAutoplay] / [prepareForBackgroundHoist] bumps
-  /// it. Because those methods `await` a slow URL resolution mid-way
-  /// through mutating `_queue`/`_concat`, two overlapping calls (rapid
-  /// taps in a list, or a browser hoist racing a tap) would otherwise
-  /// interleave and desync the concat window from the logical queue —
-  /// the "poster shows one song but another plays / nothing plays"
-  /// bug. Each request captures the token before resolving and bails
-  /// out if a newer request has superseded it: latest tap wins, and no
-  /// stale call is ever allowed to commit to the players.
-  ///
-  /// Serialization chain for playback-initiation. Each initiator runs
-  /// AFTER the previous one finishes, so two overlapping calls can never
-  /// interleave their `_concat.clear()`/rebuild steps (which share the
-  /// single [_concat] instance and would otherwise corrupt the window).
-  /// Combined with the request token, this gives strict "latest-tap-wins"
-  /// with no torn state.
+  /// Generations currently resolving lazy concat tails. Tracking per
+  /// generation lets a replacement queue begin resolving immediately while
+  /// stale work from the previous queue winds down.
+  final Set<int> _upcomingResolutionsInFlight = <int>{};
+
+  /// Changes whenever the logical queue is replaced or structurally mutated.
+  /// Async source and recommendation work must verify both this value and the
+  /// captured track identity before committing a result.
+  int _queueGeneration = 0;
+  final Set<int> _relatedRequestsInFlight = <int>{};
+
+  bool _sameTrackIdentity(Track left, Track right) =>
+      left.id == right.id && left.sourceVideoId == right.sourceVideoId;
+
+  void _markQueueStructureChanged() {
+    _queueGeneration++;
+  }
+
+  /// Monotonic token for playback-initiation requests. Calls that mutate the
+  /// player source use this serializer so shared concat updates cannot overlap.
   final InitSerializer _serializer = InitSerializer();
 
   /// True while [token] is still the newest playback-initiation request.
@@ -295,6 +297,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       // on a main player that was ramped toward 0 (with the overlay still
       // holding the previous "next" track).
       await _cancelActiveCrossfade();
+      _markQueueStructureChanged();
       _queue
         ..clear()
         ..addAll(tracks);
@@ -331,7 +334,9 @@ class MelodyAudioHandler extends BaseAudioHandler
     required int startAt,
     int initialResolveCount = 3,
   }) async {
+    final generation = _queueGeneration;
     await _concat.clear();
+    if (generation != _queueGeneration) return;
     if (_queue.isEmpty) {
       _concatStartIndex = 0;
       return;
@@ -340,11 +345,20 @@ class MelodyAudioHandler extends BaseAudioHandler
     final safeStart = startAt.clamp(0, _queue.length - 1);
     _concatStartIndex = safeStart;
     final headEnd = min(safeStart + initialResolveCount, _queue.length);
-    final tracks = _queue.sublist(safeStart, headEnd);
+    final tracks = List<Track>.of(_queue.sublist(safeStart, headEnd));
     final sources = await Future.wait(tracks.map(_makeSource));
+
+    if (generation != _queueGeneration ||
+        safeStart + tracks.length > _queue.length) {
+      return;
+    }
+    for (var i = 0; i < tracks.length; i++) {
+      if (!_sameTrackIdentity(_queue[safeStart + i], tracks[i])) return;
+    }
 
     final failedQueueIndices = <int>[];
     for (var i = 0; i < sources.length; i++) {
+      if (generation != _queueGeneration) return;
       final source = sources[i];
       if (source != null) {
         await _concat.add(source);
@@ -354,11 +368,13 @@ class MelodyAudioHandler extends BaseAudioHandler
     }
 
     // Descending removal avoids index shifts deleting unrelated tracks.
-    for (final index in failedQueueIndices.reversed) {
-      _queue.removeAt(index);
-    }
     if (failedQueueIndices.isNotEmpty) {
+      for (final index in failedQueueIndices.reversed) {
+        _queue.removeAt(index);
+      }
+      _markQueueStructureChanged();
       queue.add(_queue.map((t) => t.toMediaItem()).toList());
+      unawaited(_persistQueue());
     }
 
     if (_concat.length == 0) {
@@ -393,26 +409,46 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// resolved sources for the next couple of tracks so just_audio's
   /// native auto-advance can jump straight to them.
   Future<void> _ensureUpcomingResolved() async {
-    if (_resolvingNext || _queue.isEmpty) return;
-    _resolvingNext = true;
+    if (_queue.isEmpty) return;
+    final generation = _queueGeneration;
+    if (!_upcomingResolutionsInFlight.add(generation)) return;
+    var retryCurrentGeneration = false;
     try {
       final currentConcatIndex =
           _player.currentIndex ?? (_currentIndex - _concatStartIndex);
       // Keep two materialized sources after the active source.
-      while (_concat.length < currentConcatIndex + 3) {
-        final queueIndex = _concatStartIndex + _concat.length;
-        if (queueIndex >= _queue.length) break;
-        final src = await _makeSource(_queue[queueIndex]);
+      while (generation == _queueGeneration &&
+          _concat.length < currentConcatIndex + 3) {
+        final expectedConcatLength = _concat.length;
+        final queueIndex = _concatStartIndex + expectedConcatLength;
+        if (queueIndex < 0 || queueIndex >= _queue.length) break;
+        final track = _queue[queueIndex];
+        final src = await _makeSource(track);
+
+        // URL resolution may finish after a tap, reorder, removal, or related
+        // append changed the logical queue. Never commit that stale source.
+        if (generation != _queueGeneration ||
+            queueIndex >= _queue.length ||
+            _concat.length != expectedConcatLength ||
+            !_sameTrackIdentity(_queue[queueIndex], track)) {
+          return;
+        }
+
         if (src != null) {
           await _concat.add(src);
         } else {
           // Removing at the window tail preserves its contiguous mapping.
           _queue.removeAt(queueIndex);
+          _markQueueStructureChanged();
           queue.add(_queue.map((t) => t.toMediaItem()).toList());
+          unawaited(_persistQueue());
+          retryCurrentGeneration = true;
+          return;
         }
       }
     } finally {
-      _resolvingNext = false;
+      _upcomingResolutionsInFlight.remove(generation);
+      if (retryCurrentGeneration) unawaited(_ensureUpcomingResolved());
     }
   }
 
@@ -420,12 +456,12 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// related tracks and append. This is the "infinite radio" behaviour
   /// Spotify/YMusic use.
   Future<void> _maybeAppendRelated() async {
-    if (_currentIndex + 3 < _queue.length) return;
-    if (_appendingRelated) return;
-    _appendingRelated = true;
+    if (_currentIndex + 3 < _queue.length || _queue.isEmpty) return;
+
+    final generation = _queueGeneration;
+    if (!_relatedRequestsInFlight.add(generation)) return;
+    final seed = _queue.last;
     try {
-      if (_queue.isEmpty) return;
-      final seed = _queue.last;
       List<Track> pool = const [];
       try {
         pool = await _yt.related(seed.sourceVideoId, limit: 15);
@@ -435,6 +471,16 @@ class MelodyAudioHandler extends BaseAudioHandler
           pool = await _yt.search(seed.artist, limit: 15);
         } catch (_) {}
       }
+
+      // Never inspect or append to a changed queue using results fetched for
+      // an older generation or a different tail track. A replacement
+      // generation may have its own request in flight at the same time.
+      if (generation != _queueGeneration ||
+          _queue.isEmpty ||
+          !_sameTrackIdentity(_queue.last, seed)) {
+        return;
+      }
+
       // Build a set of normalized titles already in the queue so we
       // don't re-add the same song from a different channel (VEVO vs
       // Topic vs lyric-video re-uploads) — that was the "next plays the
@@ -451,18 +497,23 @@ class MelodyAudioHandler extends BaseAudioHandler
         picks.add(t);
         if (picks.length >= 8) break;
       }
-      if (picks.isEmpty) return;
+      if (picks.isEmpty ||
+          generation != _queueGeneration ||
+          _queue.isEmpty ||
+          !_sameTrackIdentity(_queue.last, seed)) {
+        return;
+      }
       _queue.addAll(picks);
+      _markQueueStructureChanged();
       queue.add(_queue.map((t) => t.toMediaItem()).toList());
+      unawaited(_persistQueue());
       // Kick off resolution for the new items so they're ready when we
       // reach them.
       unawaited(_ensureUpcomingResolved());
     } finally {
-      _appendingRelated = false;
+      _relatedRequestsInFlight.remove(generation);
     }
   }
-
-  bool _appendingRelated = false;
 
   bool _reasonableDuration(Track t) {
     final s = t.duration.inSeconds;
@@ -524,6 +575,7 @@ class MelodyAudioHandler extends BaseAudioHandler
     final queueIndex = _queueIndexForConcat(concatIndex);
     if (concatIndex == null || queueIndex == null) return;
 
+    _markQueueStructureChanged();
     try {
       await _concat.removeAt(concatIndex);
       _queue.removeAt(queueIndex);
@@ -534,6 +586,7 @@ class MelodyAudioHandler extends BaseAudioHandler
         _currentIndex = queueIndex.clamp(0, _queue.length - 1);
       }
       queue.add(_queue.map((t) => t.toMediaItem()).toList());
+      unawaited(_persistQueue());
     } catch (_) {}
 
     if (_concat.length > 0) {
@@ -563,6 +616,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       // old "next" track). Reset both players first, or the new song
       // plays silently on the muted main player.
       await _cancelActiveCrossfade();
+      _markQueueStructureChanged();
       _queue
         ..clear()
         ..add(seed);
@@ -587,17 +641,21 @@ class MelodyAudioHandler extends BaseAudioHandler
   // ---------------------------------------------------------------------
 
   static const _queueBoxName = 'queue';
+  Future<void> _persistenceChain = Future<void>.value();
 
   Future<void> _restoreQueue() async {
     if (!Hive.isBoxOpen(_queueBoxName)) return;
     final box = Hive.box<Track>(_queueBoxName);
     if (box.isEmpty) return;
-    final settings = Hive.box('settings');
-    final savedIndex = settings.get('queueIndex', defaultValue: 0) as int;
+    final rawSavedIndex = Hive.isBoxOpen('settings')
+        ? Hive.box('settings').get('queueIndex', defaultValue: 0)
+        : 0;
+    final savedIndex = rawSavedIndex is int ? rawSavedIndex : 0;
 
     _queue
       ..clear()
       ..addAll(box.values);
+    _markQueueStructureChanged();
     _currentIndex = savedIndex.clamp(0, _queue.length - 1);
     _concatStartIndex = _currentIndex;
     // Keep the queue in memory so the user CAN resume, but do NOT
@@ -608,14 +666,29 @@ class MelodyAudioHandler extends BaseAudioHandler
     // We intentionally skip both `queue.add(...)` and `mediaItem.add`.
   }
 
-  Future<void> _persistQueue() async {
-    if (!Hive.isBoxOpen(_queueBoxName)) return;
-    final box = Hive.box<Track>(_queueBoxName);
-    await box.clear();
-    await box.addAll(_queue);
-    final settings = Hive.box('settings');
-    await settings.put('queueIndex', _currentIndex);
-    await settings.put('queuePositionMs', _player.position.inMilliseconds);
+  Future<void> _persistQueue() {
+    final tracks = List<Track>.unmodifiable(_queue);
+    final index =
+        tracks.isEmpty ? 0 : _currentIndex.clamp(0, tracks.length - 1);
+    final positionMs = tracks.isEmpty ? 0 : _player.position.inMilliseconds;
+
+    final write = _persistenceChain.then((_) async {
+      if (!Hive.isBoxOpen(_queueBoxName)) return;
+      final box = Hive.box<Track>(_queueBoxName);
+      await box.clear();
+      await box.addAll(tracks);
+      if (!Hive.isBoxOpen('settings')) return;
+      final settings = Hive.box('settings');
+      await settings.put('queueIndex', index);
+      await settings.put('queuePositionMs', positionMs);
+    });
+    _persistenceChain = write.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('[AudioHandler] queue persistence failed: $error');
+      },
+    );
+    return write;
   }
 
   // ---------------------------------------------------------------------
@@ -689,7 +762,8 @@ class MelodyAudioHandler extends BaseAudioHandler
     final rawBase = box.get('crossfadeSeconds');
     final base = rawBase is int ? rawBase.clamp(0, 12) : 5;
     if (base == 0) return 0;
-    final auto = box.get('crossfadeAuto', defaultValue: false) as bool;
+    final rawAuto = box.get('crossfadeAuto', defaultValue: false);
+    final auto = rawAuto is bool ? rawAuto : false;
     if (!auto) return base;
     // AutoMix adaptive duration — short songs get shorter fades.
     if (_currentIndex >= 0 && _currentIndex < _queue.length) {
@@ -705,14 +779,15 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   bool _loudnessMatchEnabled() {
     if (!Hive.isBoxOpen('settings')) return true;
-    return Hive.box('settings')
-        .get('crossfadeLoudnessMatch', defaultValue: true) as bool;
+    final raw =
+        Hive.box('settings').get('crossfadeLoudnessMatch', defaultValue: true);
+    return raw is bool ? raw : true;
   }
 
   bool _fadeDebugEnabled() {
     if (!Hive.isBoxOpen('settings')) return false;
-    return Hive.box('settings')
-        .get('crossfadeDebug', defaultValue: false) as bool;
+    final raw = Hive.box('settings').get('crossfadeDebug', defaultValue: false);
+    return raw is bool ? raw : false;
   }
 
   /// Surface a crossfade lifecycle event. Always logs to the console;
@@ -759,7 +834,8 @@ class MelodyAudioHandler extends BaseAudioHandler
       final url = await _yt.resolveAudioUrl(nextTrack.sourceVideoId);
       final resolveMs = DateTime.now().difference(resolveStart).inMilliseconds;
       if (resolveMs > 400) {
-        _fadeDebug('slow URL resolve: ${resolveMs}ms (fade window may be lost)');
+        _fadeDebug(
+            'slow URL resolve: ${resolveMs}ms (fade window may be lost)');
       }
       await overlay.setAudioSource(
         AudioSource.uri(Uri.parse(url)),
@@ -888,6 +964,7 @@ class MelodyAudioHandler extends BaseAudioHandler
         }
       }
 
+      _markQueueStructureChanged();
       // Re-anchor the current index by identity, then rebuild the window
       // around it and resume from the same position.
       if (current != null) {
@@ -949,7 +1026,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   @override
   Future<void> pause() async {
     await _player.pause();
-    _persistQueue();
+    unawaited(_persistQueue());
   }
 
   @override
@@ -992,6 +1069,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       await _player.setVolume(1.0);
       if (_crossfadeLazy != null) await _crossfadeLazy!.stop();
     } catch (_) {}
+    _markQueueStructureChanged();
     _queue.clear();
     _currentIndex = 0;
     _concatStartIndex = 0;
@@ -1004,6 +1082,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       processingState: AudioProcessingState.idle,
       playing: false,
     ));
+    await _persistQueue();
   }
 
   bool _isSkipping = false;
@@ -1084,25 +1163,41 @@ class MelodyAudioHandler extends BaseAudioHandler
   Future<void> addQueueItem(MediaItem mediaItem) async {
     final track = _trackFromMediaItem(mediaItem);
     _queue.add(track);
+    _markQueueStructureChanged();
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    unawaited(_persistQueue());
     unawaited(_ensureUpcomingResolved());
   }
 
   Future<void> playNext(Track track) async {
     final insertAt = (_currentIndex + 1).clamp(0, _queue.length);
     _queue.insert(insertAt, track);
+    _markQueueStructureChanged();
+    final generation = _queueGeneration;
+    queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    unawaited(_persistQueue());
 
     final concatInsertIndex = insertAt - _concatStartIndex;
     if (concatInsertIndex >= 0 && concatInsertIndex <= _concat.length) {
       final src = await _makeSource(track);
+      if (generation != _queueGeneration ||
+          insertAt >= _queue.length ||
+          !_sameTrackIdentity(_queue[insertAt], track)) {
+        unawaited(_ensureUpcomingResolved());
+        return;
+      }
       if (src != null) {
         await _concat.insert(concatInsertIndex, src);
       } else {
         _queue.removeAt(insertAt);
+        _markQueueStructureChanged();
+        queue.add(_queue.map((t) => t.toMediaItem()).toList());
+        unawaited(_persistQueue());
         errorEvents.add('Could not add unavailable track');
       }
+    } else {
+      unawaited(_ensureUpcomingResolved());
     }
-    queue.add(_queue.map((t) => t.toMediaItem()).toList());
   }
 
   Future<void> startRadio(Track seed) async {
@@ -1121,6 +1216,7 @@ class MelodyAudioHandler extends BaseAudioHandler
     final library = <Track>{...libRepo, ...history}.toList()..shuffle();
     if (library.isEmpty) return;
     final seed = library.first;
+    final generation = _queueGeneration;
 
     final related = <Track>[];
     try {
@@ -1139,7 +1235,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       if (i < related.length) mix.add(related[i]);
     }
     final unique = mix.toSet().toList();
-    if (unique.isEmpty) return;
+    if (unique.isEmpty || generation != _queueGeneration) return;
 
     shuffleMode.add(true);
     await setQueue(unique);
@@ -1151,6 +1247,7 @@ class MelodyAudioHandler extends BaseAudioHandler
 
     final concatIndex = _concatIndexForQueue(index);
     _queue.removeAt(index);
+    _markQueueStructureChanged();
     if (concatIndex != null) {
       await _concat.removeAt(concatIndex);
     } else if (index < _concatStartIndex) {
@@ -1167,6 +1264,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       _currentIndex = _queue.length - 1;
     }
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    unawaited(_persistQueue());
   }
 
   /// Reorder a queue item while preserving the materialized window.
@@ -1183,6 +1281,7 @@ class MelodyAudioHandler extends BaseAudioHandler
 
     final track = _queue.removeAt(oldIndex);
     _queue.insert(newIndex, track);
+    _markQueueStructureChanged();
 
     if (oldIndex == _currentIndex) {
       _currentIndex = newIndex;
@@ -1209,26 +1308,78 @@ class MelodyAudioHandler extends BaseAudioHandler
     }
 
     queue.add(_queue.map((t) => t.toMediaItem()).toList());
+    unawaited(_persistQueue());
   }
 
   // ---------------------------------------------------------------------
   //  Pre-warm hoist (browser → native audio background handoff)
   // ---------------------------------------------------------------------
 
-  String? _warmedVideoId;
+  Track? _warmedTrack;
+  String? _warmedUrl;
+  int _warmRequest = 0;
 
-  Future<void> prepareForBackgroundHoist(Track track) {
-    if (_warmedVideoId == track.sourceVideoId) return Future<void>.value();
-    _warmedVideoId = track.sourceVideoId;
-    // Join the same serialization chain as setQueue/playWithAutoplay so
-    // a hoist warm-up can't interleave its _concat.clear()/add with a
-    // concurrent tap and leave a half-built window.
-    return _serializeInit((token) async {
-      try {
-        final url = await _yt.resolveAudioUrl(track.sourceVideoId);
-        if (_player.playing) return; // don't clobber active playback
-        // A real tap superseded this warm-up — let it win.
-        if (!_isCurrentRequest(token)) return;
+  /// Resolve and cache only. Player, queue, media state, position, volume,
+  /// and history remain untouched until [resumeWarmedHoist].
+  Future<bool> prepareForBackgroundHoist(Track track) async {
+    final request = ++_warmRequest;
+    if (_warmedTrack?.sourceVideoId == track.sourceVideoId &&
+        _warmedUrl != null) {
+      _warmedTrack = track;
+      return true;
+    }
+
+    try {
+      final url = await _yt.resolveAudioUrl(track.sourceVideoId);
+      if (request != _warmRequest) return false;
+      _warmedTrack = track;
+      _warmedUrl = url;
+      return true;
+    } catch (e) {
+      debugPrint('[Hoist] warm failed: $e');
+      if (request == _warmRequest) {
+        _warmedTrack = null;
+        _warmedUrl = null;
+      }
+      return false;
+    }
+  }
+
+  /// Commit the latest warmed track under the same serializer as every other
+  /// playback initiator. Returns true only after native playback is observed.
+  Future<bool> resumeWarmedHoist({
+    required String videoId,
+    required Duration startAt,
+  }) async {
+    final track = _warmedTrack;
+    final url = _warmedUrl;
+    final warmRequest = _warmRequest;
+    if (track == null || url == null || track.sourceVideoId != videoId) {
+      return false;
+    }
+
+    var started = false;
+    try {
+      await _serializeInit((token) async {
+        if (!_isCurrentRequest(token) ||
+            warmRequest != _warmRequest ||
+            _warmedTrack?.sourceVideoId != track.sourceVideoId ||
+            _warmedUrl != url) {
+          return;
+        }
+        if (_player.playing &&
+            currentTrack?.sourceVideoId != track.sourceVideoId) {
+          return;
+        }
+
+        await _cancelActiveCrossfade();
+        if (!_isCurrentRequest(token) || warmRequest != _warmRequest) return;
+
+        final source = AudioSource.uri(
+          Uri.parse(url),
+          tag: track.toMediaItem(),
+        );
+        _markQueueStructureChanged();
         _queue
           ..clear()
           ..add(track);
@@ -1237,32 +1388,42 @@ class MelodyAudioHandler extends BaseAudioHandler
         queue.add(_queue.map((t) => t.toMediaItem()).toList());
         mediaItem.add(track.toMediaItem());
         await _concat.clear();
-        if (!_isCurrentRequest(token)) return;
-        await _concat
-            .add(AudioSource.uri(Uri.parse(url), tag: track.toMediaItem()));
-        await _player.seek(Duration.zero, index: 0);
-        await _player.setVolume(0.0);
-      } catch (e) {
-        debugPrint('[Hoist] warm failed: $e');
-        _warmedVideoId = null;
-      }
-    });
-  }
+        if (!_isCurrentRequest(token) || warmRequest != _warmRequest) return;
+        await _concat.add(source);
+        await _player.seek(startAt, index: 0);
+        await _player.setVolume(1.0);
 
-  Future<void> resumeWarmedHoist({required Duration startAt}) async {
-    if (_warmedVideoId == null) return;
-    try {
-      if (startAt > Duration.zero) await _player.seek(startAt);
-      await _player.setVolume(1.0);
-      await _player.play();
-      unawaited(_maybeAppendRelated());
+        final playAttempt = _player.play();
+        unawaited(playAttempt.catchError((Object error, StackTrace stackTrace) {
+          debugPrint('[Hoist] playback failed: $error');
+        }));
+        try {
+          if (!_player.playing) {
+            await _player.playingStream
+                .firstWhere((playing) => playing)
+                .timeout(const Duration(seconds: 5));
+          }
+          started = _player.playing;
+        } on TimeoutException {
+          started = false;
+        }
+
+        if (started) {
+          unawaited(_persistQueue());
+          unawaited(_maybeAppendRelated());
+        }
+      });
     } catch (e) {
       debugPrint('[Hoist] resume failed: $e');
+      return false;
     }
+    return started;
   }
 
   void clearWarmedHoist() {
-    _warmedVideoId = null;
+    _warmRequest++;
+    _warmedTrack = null;
+    _warmedUrl = null;
   }
 
   // ---------------------------------------------------------------------
@@ -1386,7 +1547,8 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   /// Public converter so providers can map the broadcast `queue` of
   /// MediaItems back into Tracks for the UI.
-  Track trackFromMediaItem(MediaItem mediaItem) => _trackFromMediaItem(mediaItem);
+  Track trackFromMediaItem(MediaItem mediaItem) =>
+      _trackFromMediaItem(mediaItem);
 
   Track _trackFromMediaItem(MediaItem mediaItem) => Track(
         id: mediaItem.id,

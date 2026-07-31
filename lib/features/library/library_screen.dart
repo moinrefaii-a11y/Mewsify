@@ -6,6 +6,7 @@ import 'package:hive_flutter/hive_flutter.dart';
 import '../../core/providers.dart';
 import '../../data/models/playlist.dart';
 import '../../data/models/track.dart';
+import '../../services/playlist_transfer_service.dart';
 import '../../widgets/liked_songs_tile.dart';
 import '../../widgets/track_actions_sheet.dart';
 import '../../widgets/track_artwork.dart';
@@ -160,13 +161,33 @@ class _PlaylistsTab extends ConsumerWidget {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-              child: FilledButton.tonalIcon(
-                icon: const Icon(Icons.add_rounded),
-                label: const Text('New playlist'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size.fromHeight(44),
-                ),
-                onPressed: () => _createPlaylist(context, ref),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxWidth < 520;
+                  final create = FilledButton.tonalIcon(
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('New'),
+                    onPressed: () => _createPlaylist(context, ref),
+                  );
+                  final import = OutlinedButton.icon(
+                    icon: const Icon(Icons.content_paste_go_rounded),
+                    label: const Text('Import from clipboard'),
+                    onPressed: () => _importPlaylist(context, ref),
+                  );
+                  if (compact) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [create, const SizedBox(height: 8), import],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: create),
+                      const SizedBox(width: 10),
+                      Expanded(child: import),
+                    ],
+                  );
+                },
               ),
             ),
             Expanded(
@@ -236,29 +257,110 @@ class _PlaylistsTab extends ConsumerWidget {
 
   Future<void> _createPlaylist(BuildContext context, WidgetRef ref) async {
     final controller = TextEditingController();
-    final name = await showDialog<String>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('New playlist'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'Playlist name'),
+    try {
+      final name = await showDialog<String>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('New playlist'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: 'Playlist name'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, controller.text),
+              child: const Text('Create'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: const Text('Create'),
-          ),
-        ],
-      ),
-    );
-    if (name != null && name.trim().isNotEmpty) {
-      await ref.read(libraryProvider).createPlaylist(name);
+      );
+      if (name != null && name.trim().isNotEmpty) {
+        final playlist = await ref.read(libraryProvider).createPlaylist(name);
+        if (context.mounted) {
+          await Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => PlaylistScreen(playlistId: playlist.id),
+            ),
+          );
+        }
+      }
+    } catch (error) {
+      if (context.mounted) {
+        _showError(context, 'Could not create playlist', error);
+      }
+    } finally {
+      controller.dispose();
     }
+  }
+
+  Future<void> _importPlaylist(BuildContext context, WidgetRef ref) async {
+    const transfer = PlaylistTransferService();
+    try {
+      final decoded = await transfer.decodeFromClipboard();
+      if (!context.mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Import playlist?'),
+          content: Text(
+            '“${decoded.playlistName}”\n'
+            '${decoded.tracks.length} tracks'
+            '${decoded.skippedCount == 0 ? '' : '\n${decoded.skippedCount} duplicate tracks will be skipped.'}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Import'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !context.mounted) return;
+
+      final result = await ref.read(libraryProvider).importPlaylist(
+            name: decoded.playlistName,
+            tracks: decoded.tracks,
+            customCoverUrl: decoded.customCoverUrl,
+          );
+      if (!context.mounted) return;
+      final duplicateCount = decoded.skippedCount + result.duplicateCount;
+      final duplicateMessage = duplicateCount == 0
+          ? ''
+          : ' $duplicateCount duplicate ${duplicateCount == 1 ? 'was' : 'were'} skipped.';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Imported ${result.importedTrackCount} tracks.$duplicateMessage',
+          ),
+        ),
+      );
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => PlaylistScreen(playlistId: result.playlist.id),
+        ),
+      );
+    } catch (error) {
+      if (context.mounted) {
+        _showError(context, 'Could not import playlist', error);
+      }
+    }
+  }
+
+  void _showError(BuildContext context, String message, Object error) {
+    final detail = error is PlaylistTransferException
+        ? error.message
+        : 'Please try again.';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('$message. $detail')),
+    );
   }
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/providers.dart';
+import '../../data/models/track.dart';
 import '../../widgets/eq_indicator.dart';
 import '../../widgets/track_artwork.dart';
 
@@ -17,11 +18,37 @@ class QueueSheet extends ConsumerStatefulWidget {
 }
 
 class _QueueSheetState extends ConsumerState<QueueSheet> {
+  bool _sameTrack(Track first, Track second) =>
+      first.id == second.id && first.sourceVideoId == second.sourceVideoId;
+
+  int? _validatedSnapshotIndex(
+    List<Track> snapshot,
+    int snapshotIndex,
+    List<Track> latest,
+  ) {
+    if (snapshotIndex < 0 ||
+        snapshotIndex >= snapshot.length ||
+        snapshotIndex >= latest.length) {
+      return null;
+    }
+    return _sameTrack(snapshot[snapshotIndex], latest[snapshotIndex])
+        ? snapshotIndex
+        : null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final handler = ref.read(audioHandlerProvider);
-    final tracks = handler.currentQueue;
-    final current = handler.currentIndex;
+    final tracks = ref.watch(queueProvider).valueOrNull ?? handler.currentQueue;
+    final currentTrack = ref.watch(currentTrackProvider).valueOrNull;
+    var current = handler.currentIndex;
+    if (current < 0 ||
+        current >= tracks.length ||
+        (currentTrack != null && !_sameTrack(tracks[current], currentTrack))) {
+      current = currentTrack == null
+          ? -1
+          : tracks.indexWhere((track) => _sameTrack(track, currentTrack));
+    }
     final scheme = Theme.of(context).colorScheme;
 
     final upNext = <int>[];
@@ -90,28 +117,76 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                     SliverReorderableList(
                       itemCount: upNext.length,
                       onReorderItem: (oldI, newI) async {
-                        // onReorderItem reports the final insertion index.
-                        final from = upNext[oldI];
-                        final to = upNext[newI];
+                        if (oldI < 0 || oldI >= upNext.length) return;
+
+                        // Flutter reports insertion slots and can report
+                        // itemCount for a drag to the end. Normalize that
+                        // slot before mapping the displayed subset back to
+                        // the full logical queue.
+                        var displayedTo = newI;
+                        if (displayedTo > oldI) displayedTo--;
+                        displayedTo = displayedTo.clamp(0, upNext.length - 1);
+                        if (displayedTo == oldI) return;
+
+                        final movingQueueIndex = upNext[oldI];
+                        final targetQueueIndex = upNext[displayedTo];
+                        if (movingQueueIndex < 0 ||
+                            movingQueueIndex >= tracks.length ||
+                            targetQueueIndex < 0 ||
+                            targetQueueIndex >= tracks.length) {
+                          return;
+                        }
+                        final latest = handler.currentQueue;
+                        final from = _validatedSnapshotIndex(
+                          tracks,
+                          movingQueueIndex,
+                          latest,
+                        );
+                        final to = _validatedSnapshotIndex(
+                          tracks,
+                          targetQueueIndex,
+                          latest,
+                        );
+                        if (from == null ||
+                            to == null ||
+                            from <= handler.currentIndex ||
+                            to <= handler.currentIndex) {
+                          return;
+                        }
                         await handler.moveQueueItem(from, to);
-                        setState(() {});
                       },
                       itemBuilder: (context, i) {
                         final qi = upNext[i];
                         final t = tracks[qi];
                         return _QueueRow(
-                          key: ValueKey('q_${t.id}_$qi'),
+                          key: ValueKey(
+                            'q_${t.id}_${t.sourceVideoId}_$qi',
+                          ),
                           title: t.title,
                           artist: t.artist,
                           thumb: t.thumbnailUrl,
                           reorderIndex: i,
                           onTap: () {
-                            handler.skipToQueueItem(qi);
+                            final latestIndex = _validatedSnapshotIndex(
+                              tracks,
+                              qi,
+                              handler.currentQueue,
+                            );
+                            if (latestIndex == null) return;
+                            handler.skipToQueueItem(latestIndex);
                             Navigator.of(context).pop();
                           },
                           onRemove: () async {
-                            await handler.removeQueueItemAt(qi);
-                            setState(() {});
+                            final latestIndex = _validatedSnapshotIndex(
+                              tracks,
+                              qi,
+                              handler.currentQueue,
+                            );
+                            if (latestIndex == null ||
+                                latestIndex <= handler.currentIndex) {
+                              return;
+                            }
+                            await handler.removeQueueItemAt(latestIndex);
                           },
                         );
                       },

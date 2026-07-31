@@ -53,76 +53,104 @@ class _VideoViewState extends ConsumerState<VideoView> {
   String? _error;
 
   Timer? _syncTimer;
-  StreamSubscription<ProgressData>? _progressSub;
-
-  /// Default to 360p — loads fast on mobile data and stays smooth on
-  /// low-end phones. The user can bump it up via the tap-to-reveal
-  /// resolution picker.
-  int _preferredHeight = 360;
-
-  /// The resolution options we surface in the picker. 360p is the
-  /// default; 720p is the ceiling for the two-player sync approach
-  /// (higher just costs bandwidth without a real quality win on a
-  /// phone screen).
-  static const List<int> _resOptions = [360, 480, 720];
-
-  /// Tap-to-reveal overlay state. Controls (resolution picker +
-  /// fullscreen button) are hidden until the user taps the video,
-  /// then auto-hide after 3 s.
-  bool _showControls = false;
   Timer? _hideTimer;
-
-  /// Guards against overlapping reloads when the user taps several
-  /// resolutions quickly.
+  Future<void>? _syncInFlight;
   bool _switchingRes = false;
+  bool _showControls = false;
+
+  /// The state owns every video controller. Fullscreen only borrows one while
+  /// its tracked route is open; disposal first closes that route and waits for
+  /// it to release the controller.
+  PageRoute<void>? _fullscreenRoute;
+  NavigatorState? _fullscreenNavigator;
+  VideoPlayerController? _fullscreenController;
+  Future<void>? _fullscreenClosed;
+
+  /// Every load captures this generation. Track/quality changes invalidate
+  /// older work so a slow previous request can never replace the latest one.
+  int _loadGeneration = 0;
+  int _qualityChangeGeneration = 0;
+
+  /// 0 = Auto; fixed values are persisted by [videoQualityProvider].
+  late int _qualityPreference;
+  late int _preferredHeight;
+  int _stableTicks = 0;
+  int _bufferingTicks = 0;
+  DateTime _lastAutoSwitch = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static const List<int> _resOptions = [0, 360, 480, 720];
 
   @override
   void initState() {
     super.initState();
-    _load();
-    Future.microtask(() {
-      if (mounted) ref.read(videoPlayingProvider.notifier).state = true;
-    });
+    _qualityPreference = ref.read(videoQualityProvider);
+    _preferredHeight = _qualityPreference == 0 ? 480 : _qualityPreference;
+    unawaited(_load());
   }
 
   @override
   void didUpdateWidget(covariant VideoView old) {
     super.didUpdateWidget(old);
     if (old.videoId != widget.videoId) {
-      _teardown();
       setState(() {
         _initializing = true;
         _error = null;
       });
-      _load();
+      unawaited(_load(preserveCurrent: false));
     }
   }
 
-  Future<void> _load() async {
+  bool _isCurrentLoad(int generation, String videoId) {
+    return mounted &&
+        generation == _loadGeneration &&
+        videoId == widget.videoId;
+  }
+
+  bool _isCurrentController(
+    VideoPlayerController controller,
+    int generation,
+  ) {
+    return mounted &&
+        generation == _loadGeneration &&
+        identical(controller, _controller) &&
+        controller.value.isInitialized;
+  }
+
+  void _updateVideoPlaying() {
+    if (!mounted) return;
+    final controller = _controller;
+    ref.read(videoPlayingProvider.notifier).state =
+        controller != null && controller.value.isInitialized;
+  }
+
+  /// Resolve and prepare video without ever pausing the audio timeline. For a
+  /// quality change, the initialized controller remains visible until its
+  /// replacement is ready. Track changes detach the obsolete controller first.
+  Future<void> _load({bool preserveCurrent = false}) async {
+    final generation = ++_loadGeneration;
+    final requestedVideoId = widget.videoId;
     final handler = ref.read(audioHandlerProvider);
     final audio = handler.rawPlayer;
-    // Snapshot audio state *before* we pause it so we can restore
-    // exactly what the user had (playing / paused, at what second).
-    final wasPlaying = audio.playing;
-    final targetPos = audio.position;
+    VideoPlayerController? candidate;
+
+    await _suspendSync();
+    if (!_isCurrentLoad(generation, requestedVideoId)) return;
+
+    if (!preserveCurrent) {
+      final obsolete = _controller;
+      _controller = null;
+      _updateVideoPlaying();
+      if (obsolete != null) unawaited(_disposeController(obsolete));
+    }
 
     try {
-      // Pausing audio during the video load window keeps the two
-      // timelines from drifting apart. Otherwise the audio would run
-      // during the ~1 s it takes to fetch the video URL + initialize
-      // the controller, and the video would spawn already-behind.
-      if (wasPlaying) {
-        try {
-          await audio.pause();
-        } catch (_) {}
-      }
+      final url = await ref.read(youtubeSourceProvider).resolveVideoOnlyUrl(
+            requestedVideoId,
+            preferredHeight: _preferredHeight,
+          );
+      if (!_isCurrentLoad(generation, requestedVideoId)) return;
 
-      final source = ref.read(youtubeSourceProvider);
-      final url = await source.resolveVideoOnlyUrl(
-        widget.videoId,
-        preferredHeight: _preferredHeight,
-      );
-      final controller = VideoPlayerController.networkUrl(
+      final next = VideoPlayerController.networkUrl(
         Uri.parse(url),
         httpHeaders: const {
           'User-Agent':
@@ -131,147 +159,339 @@ class _VideoViewState extends ConsumerState<VideoView> {
         },
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
       );
-      await controller.initialize();
-      await controller.setVolume(0.0);
-      if (!mounted) {
-        controller.dispose();
-        return;
-      }
-      _controller = controller;
+      candidate = next;
+      await next.initialize();
+      if (!_isCurrentLoad(generation, requestedVideoId)) return;
+      await next.setVolume(0.0);
+      if (!_isCurrentLoad(generation, requestedVideoId)) return;
 
-      if (targetPos > Duration.zero) {
-        await controller.seekTo(targetPos);
+      // Audio can move while the stream resolves, so seek using its latest
+      // position immediately before committing the candidate.
+      final target = audio.position;
+      if (target > Duration.zero) {
+        await next.seekTo(target);
+        if (!_isCurrentLoad(generation, requestedVideoId)) return;
       }
-
-      // Give the underlying player up to 1.2 s to finish buffering the
-      // first video segment at the sought position. Polling here means
-      // we launch playback the instant the frame is ready instead of
-      // hard-waiting a fixed delay.
-      final loadStart = DateTime.now();
-      while (mounted &&
-          controller.value.isBuffering &&
-          DateTime.now().difference(loadStart) <
-              const Duration(milliseconds: 1200)) {
-        await Future.delayed(const Duration(milliseconds: 50));
+      if (audio.playing) {
+        await next.play();
+        if (!_isCurrentLoad(generation, requestedVideoId)) return;
       }
 
-      if (!mounted) {
-        controller.dispose();
-        return;
+      final previous = _controller;
+      if (!_isCurrentLoad(generation, requestedVideoId)) return;
+      _controller = next;
+      candidate = null;
+      _stableTicks = 0;
+      _bufferingTicks = 0;
+      setState(() {
+        _initializing = false;
+        _error = null;
+      });
+      _updateVideoPlaying();
+      _startSyncLoop(controller: next, generation: generation);
+      if (previous != null && !identical(previous, next)) {
+        unawaited(_disposeController(previous));
       }
-
-      setState(() => _initializing = false);
-
-      // Now release both together — video first (already at the right
-      // frame + buffered), then audio a tick later so the frame is
-      // definitely on-screen when sound resumes.
-      if (wasPlaying) {
-        try {
-          await controller.play();
-        } catch (_) {}
-        try {
-          await audio.play();
-        } catch (_) {}
-      }
-      _startSyncLoop();
-    } catch (e) {
-      if (mounted) {
+    } catch (_) {
+      unawaited(
+        ref.read(diagnosticServiceProvider).warning(
+          'Video stream failed to initialize',
+          source: 'video',
+          context: <String, Object?>{
+            'preferredHeight': _preferredHeight,
+          },
+        ),
+      );
+      if (_isCurrentLoad(generation, requestedVideoId)) {
+        final retained = _controller;
         setState(() {
           _initializing = false;
-          _error = e.toString();
+          _error = retained == null
+              ? 'Video is unavailable right now. Please try again.'
+              : null;
         });
+        _updateVideoPlaying();
+        if (retained != null && retained.value.isInitialized) {
+          _startSyncLoop(controller: retained, generation: generation);
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content:
+                  Text('Could not change video quality. Please try again.'),
+            ),
+          );
+        }
       }
     } finally {
-      // Safety net: if anything went wrong along the way and we ended
-      // up with audio paused when the user actually wanted it playing,
-      // resume it. Losing music silently is the worst outcome here.
-      if (wasPlaying && !audio.playing) {
-        try {
-          await audio.play();
-        } catch (_) {}
-      }
+      final unused = candidate;
+      if (unused != null) await unused.dispose();
     }
   }
 
-  /// Runs while the widget is alive. Every 500 ms:
-  ///   * mirrors audio play/pause onto the video
-  ///   * corrects video position only when it's drifted > 900 ms, unless
-  ///     the video is currently buffering (in which case we let it catch
-  ///     up on its own instead of stacking seeks). Frequent small seeks
-  ///     re-buffer a frame each time and were the cause of stutter, so a
-  ///     slow sub-second drift is left alone.
-  void _startSyncLoop() {
+  /// One serialized sync tick at a time. Each tick is bound to both the load
+  /// generation and controller identity, so work from an old stream cannot act
+  /// after a replacement. Small drift uses 0.97/1.03 speed correction; only a
+  /// large drift seeks because seeking can discard buffered frames.
+  void _startSyncLoop({
+    required VideoPlayerController controller,
+    required int generation,
+  }) {
     _syncTimer?.cancel();
-    final handler = ref.read(audioHandlerProvider);
-    _progressSub = handler.progressStream.listen((_) {});
-    // Check twice a second, but only *correct* when the video has
-    // drifted a lot (>900 ms). Frequent small seeks were the cause of
-    // the stutter/lag — each seekTo re-buffers a frame. A slow ~sub-
-    // second drift over a song is imperceptible; we only step in when
-    // it becomes obvious. Play/pause is still mirrored every tick.
-    _syncTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
-      final controller = _controller;
-      if (controller == null || !controller.value.isInitialized) return;
-      if (controller.value.isBuffering) return;
-      final audio = handler.rawPlayer;
-      if (audio.playing && !controller.value.isPlaying) {
-        try {
-          await controller.play();
-        } catch (_) {}
-      } else if (!audio.playing && controller.value.isPlaying) {
-        try {
-          await controller.pause();
-        } catch (_) {}
+    _syncTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (_syncInFlight != null ||
+          !_isCurrentController(controller, generation)) {
+        return;
       }
-      final videoMs = controller.value.position.inMilliseconds;
-      final audioMs = audio.position.inMilliseconds;
-      final drift = (videoMs - audioMs).abs();
-      if (drift > 900) {
-        try {
-          await controller.seekTo(audio.position);
-        } catch (_) {}
-        if (kDebugMode) debugPrint('[VideoSync] corrected drift ${drift}ms');
-      }
+      late final Future<void> operation;
+      operation = _syncTick(controller, generation);
+      _syncInFlight = operation;
+      unawaited(
+        operation.whenComplete(() {
+          if (identical(_syncInFlight, operation)) _syncInFlight = null;
+        }),
+      );
     });
+  }
+
+  Future<bool> _syncAction(
+    VideoPlayerController controller,
+    int generation,
+    Future<void> Function() action,
+  ) async {
+    if (!_isCurrentController(controller, generation)) return false;
+    try {
+      await action();
+    } catch (_) {
+      return false;
+    }
+    return _isCurrentController(controller, generation);
+  }
+
+  Future<void> _syncTick(
+    VideoPlayerController controller,
+    int generation,
+  ) async {
+    if (!_isCurrentController(controller, generation)) return;
+    final audio = ref.read(audioHandlerProvider).rawPlayer;
+
+    if (controller.value.isBuffering) {
+      _bufferingTicks++;
+      _stableTicks = 0;
+      final current = await _syncAction(
+        controller,
+        generation,
+        () => controller.setPlaybackSpeed(1.0),
+      );
+      if (!current) return;
+      if (_qualityPreference == 0 &&
+          _preferredHeight == 720 &&
+          _bufferingTicks >= 4 &&
+          _autoSwitchAllowed) {
+        unawaited(_changeResolution(480, automatic: true));
+      }
+      return;
+    }
+    _bufferingTicks = 0;
+
+    if (audio.playing && !controller.value.isPlaying) {
+      final current = await _syncAction(
+        controller,
+        generation,
+        controller.play,
+      );
+      if (!current) return;
+    } else if (!audio.playing && controller.value.isPlaying) {
+      final current = await _syncAction(
+        controller,
+        generation,
+        controller.pause,
+      );
+      if (!current) return;
+    }
+
+    if (!_isCurrentController(controller, generation)) return;
+    final signedDrift = controller.value.position.inMilliseconds -
+        audio.position.inMilliseconds;
+    final drift = signedDrift.abs();
+    if (drift > 1200) {
+      var current = await _syncAction(
+        controller,
+        generation,
+        () => controller.seekTo(audio.position),
+      );
+      if (!current) return;
+      current = await _syncAction(
+        controller,
+        generation,
+        () => controller.setPlaybackSpeed(1.0),
+      );
+      if (!current) return;
+      _stableTicks = 0;
+      if (kDebugMode) debugPrint('[VideoSync] hard drift correction');
+    } else if (drift > 180 && audio.playing) {
+      final current = await _syncAction(
+        controller,
+        generation,
+        () => controller.setPlaybackSpeed(signedDrift > 0 ? 0.97 : 1.03),
+      );
+      if (!current) return;
+      _stableTicks = 0;
+    } else {
+      final current = await _syncAction(
+        controller,
+        generation,
+        () => controller.setPlaybackSpeed(1.0),
+      );
+      if (!current) return;
+      final bufferAhead = _bufferAhead(controller.value);
+      if (bufferAhead >= const Duration(seconds: 8)) {
+        _stableTicks++;
+      } else {
+        _stableTicks = 0;
+      }
+    }
+
+    // Auto begins at 480p, then upgrades after about 20 seconds of healthy
+    // playback and ample buffered video. A cooldown prevents oscillation.
+    if (_isCurrentController(controller, generation) &&
+        _qualityPreference == 0 &&
+        _preferredHeight == 480 &&
+        _stableTicks >= 40 &&
+        _autoSwitchAllowed) {
+      unawaited(_changeResolution(720, automatic: true));
+    }
+  }
+
+  Duration _bufferAhead(VideoPlayerValue value) {
+    final position = value.position;
+    var end = position;
+    for (final range in value.buffered) {
+      if (range.start <= position && range.end > end) end = range.end;
+    }
+    return end > position ? end - position : Duration.zero;
+  }
+
+  bool get _autoSwitchAllowed =>
+      DateTime.now().difference(_lastAutoSwitch) > const Duration(seconds: 35);
+
+  Future<void> _suspendSync() async {
+    _syncTimer?.cancel();
+    _syncTimer = null;
+    final inFlight = _syncInFlight;
+    if (inFlight != null) {
+      try {
+        await inFlight;
+      } catch (_) {
+        // Sync failures are non-fatal; a replacement may still proceed.
+      }
+      if (identical(_syncInFlight, inFlight)) _syncInFlight = null;
+    }
+  }
+
+  Future<void> _closeFullscreen({
+    VideoPlayerController? usingController,
+  }) async {
+    final route = _fullscreenRoute;
+    if (route == null ||
+        (usingController != null &&
+            !identical(_fullscreenController, usingController))) {
+      return;
+    }
+
+    final navigator = _fullscreenNavigator;
+    final closed = _fullscreenClosed;
+    _fullscreenRoute = null;
+    _fullscreenNavigator = null;
+    _fullscreenController = null;
+    _fullscreenClosed = null;
+
+    if (route.isActive && navigator != null && navigator.mounted) {
+      navigator.removeRoute(route);
+    }
+    try {
+      await closed;
+    } catch (_) {
+      // The route is already detached; controller disposal can continue.
+    }
+  }
+
+  Future<void> _disposeController(VideoPlayerController controller) async {
+    await _closeFullscreen(usingController: controller);
+    await controller.dispose();
   }
 
   void _teardown() {
-    _syncTimer?.cancel();
-    _syncTimer = null;
-    _progressSub?.cancel();
-    _progressSub = null;
-    _controller?.dispose();
+    _loadGeneration++;
+    final syncStopped = _suspendSync();
+    final controller = _controller;
     _controller = null;
+    if (controller != null) {
+      unawaited(() async {
+        await syncStopped;
+        await _disposeController(controller);
+      }());
+    }
   }
 
-  /// Switch to a new resolution. Tears down the current controller and
-  /// reloads the video-only stream at [height]. Audio is the master
-  /// timeline, so `_load()` re-seeks the fresh video to the audio's
-  /// current position — playback continues without interruption.
-  Future<void> _changeResolution(int height) async {
-    if (_switchingRes || height == _preferredHeight) {
-      _resetHideTimer();
-      return;
+  /// Change manual preference or perform an internal Auto adjustment. The old
+  /// controller remains visible until the replacement is ready, so audio and
+  /// UI never blank out during a normal quality switch.
+  Future<void> _changeResolution(int choice, {bool automatic = false}) async {
+    if (automatic && _switchingRes) return;
+
+    final changeGeneration = ++_qualityChangeGeneration;
+    if (_switchingRes) {
+      // A newer manual choice invalidates a replacement already resolving.
+      _loadGeneration++;
     }
     _switchingRes = true;
-    setState(() {
-      _preferredHeight = height;
-      _initializing = true;
-      _error = null;
-    });
-    _teardown();
-    await _load();
-    _switchingRes = false;
-    _resetHideTimer();
+    final target = automatic ? choice : (choice == 0 ? 480 : choice);
+
+    try {
+      if (!automatic) {
+        _qualityPreference = choice;
+        await ref.read(videoQualityProvider.notifier).set(choice);
+        if (!mounted || changeGeneration != _qualityChangeGeneration) return;
+      }
+      if (target == _preferredHeight && _controller != null) {
+        if (!mounted || changeGeneration != _qualityChangeGeneration) return;
+        final current = _controller!;
+        setState(() {});
+        if (current.value.isInitialized) {
+          _startSyncLoop(
+            controller: current,
+            generation: _loadGeneration,
+          );
+          _updateVideoPlaying();
+        }
+        return;
+      }
+
+      if (!mounted || changeGeneration != _qualityChangeGeneration) return;
+      _preferredHeight = target;
+      _lastAutoSwitch = DateTime.now();
+      setState(() {
+        _initializing = _controller == null;
+        _error = null;
+      });
+      await _load(preserveCurrent: true);
+    } finally {
+      if (changeGeneration == _qualityChangeGeneration) {
+        _switchingRes = false;
+        if (mounted) _resetHideTimer();
+      }
+    }
   }
 
   void _revealControls() {
+    if (!mounted) return;
     setState(() => _showControls = true);
     _resetHideTimer();
   }
 
   void _resetHideTimer() {
     _hideTimer?.cancel();
+    if (!mounted) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
       if (mounted) setState(() => _showControls = false);
     });
@@ -291,18 +511,38 @@ class _VideoViewState extends ConsumerState<VideoView> {
 
   void _openFullscreen() {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
-    Navigator.of(context).push(
-      PageRouteBuilder(
-        pageBuilder: (_, __, ___) => _FullscreenVideo(
-          controller: controller,
-          audioHandler: ref.read(audioHandlerProvider),
-        ),
-        opaque: true,
-        transitionDuration: const Duration(milliseconds: 220),
-        transitionsBuilder: (_, anim, __, child) =>
-            FadeTransition(opacity: anim, child: child),
+    if (!mounted ||
+        _fullscreenRoute != null ||
+        controller == null ||
+        !controller.value.isInitialized) {
+      return;
+    }
+
+    final navigator = Navigator.of(context);
+    final route = PageRouteBuilder<void>(
+      pageBuilder: (_, __, ___) => _FullscreenVideo(
+        controller: controller,
+        audioHandler: ref.read(audioHandlerProvider),
       ),
+      opaque: true,
+      transitionDuration: const Duration(milliseconds: 220),
+      transitionsBuilder: (_, anim, __, child) =>
+          FadeTransition(opacity: anim, child: child),
+    );
+    _fullscreenRoute = route;
+    _fullscreenNavigator = navigator;
+    _fullscreenController = controller;
+    final closed = navigator.push<void>(route);
+    _fullscreenClosed = closed;
+    unawaited(
+      closed.whenComplete(() {
+        if (identical(_fullscreenRoute, route)) {
+          _fullscreenRoute = null;
+          _fullscreenNavigator = null;
+          _fullscreenController = null;
+          _fullscreenClosed = null;
+        }
+      }),
     );
   }
 
@@ -364,10 +604,10 @@ class _VideoViewState extends ConsumerState<VideoView> {
                 borderRadius: BorderRadius.circular(20),
               ),
               child: IconButton(
-                tooltip: 'Fullscreen',
-                iconSize: 20,
-                padding: const EdgeInsets.all(6),
-                constraints: const BoxConstraints(),
+                tooltip: 'Open fullscreen video',
+                iconSize: 24,
+                padding: const EdgeInsets.all(12),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                 icon: const Icon(Icons.fullscreen, color: Colors.white),
                 onPressed: _openFullscreen,
               ),
@@ -383,8 +623,8 @@ class _VideoViewState extends ConsumerState<VideoView> {
               children: [
                 for (final h in _resOptions) ...[
                   _ResChip(
-                    label: '${h}p',
-                    selected: h == _preferredHeight,
+                    label: h == 0 ? 'Auto' : '${h}p',
+                    selected: h == _qualityPreference,
                     onTap: () => _changeResolution(h),
                   ),
                   const SizedBox(width: 8),
@@ -441,26 +681,33 @@ class _ResChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected
-              ? Colors.white
-              : Colors.black.withValues(alpha: 0.5),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: selected ? Colors.white : Colors.white38,
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: '$label video quality',
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          constraints: const BoxConstraints(minHeight: 48),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          decoration: BoxDecoration(
+            color:
+                selected ? Colors.white : Colors.black.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: selected ? Colors.white : Colors.white38,
+            ),
           ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? Colors.black : Colors.white,
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? Colors.black : Colors.white,
+              fontSize: 12,
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            ),
           ),
         ),
       ),
@@ -631,8 +878,7 @@ class _FullscreenTransport extends StatelessWidget {
                 iconSize: 48,
                 color: Colors.black,
                 icon: Icon(playing ? Icons.pause : Icons.play_arrow),
-                onPressed: () =>
-                    playing ? handler.pause() : handler.play(),
+                onPressed: () => playing ? handler.pause() : handler.play(),
               ),
             ),
             const SizedBox(width: 24),
@@ -676,8 +922,7 @@ class _FullscreenScrubberState extends State<_FullscreenScrubber> {
           child: Row(
             children: [
               Text(_fmt(pos),
-                  style: const TextStyle(
-                      color: Colors.white70, fontSize: 12)),
+                  style: const TextStyle(color: Colors.white70, fontSize: 12)),
               Expanded(
                 child: SliderTheme(
                   data: SliderTheme.of(context).copyWith(
@@ -703,8 +948,7 @@ class _FullscreenScrubberState extends State<_FullscreenScrubber> {
                 ),
               ),
               Text(_fmt(dur),
-                  style: const TextStyle(
-                      color: Colors.white70, fontSize: 12)),
+                  style: const TextStyle(color: Colors.white70, fontSize: 12)),
             ],
           ),
         );

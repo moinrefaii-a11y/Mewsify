@@ -246,14 +246,21 @@ class _ArtistHero extends StatelessWidget {
                       // Slight over-scale + shift for a parallax feel as
                       // the header collapses.
                       scale: 1.1 + (1 - t) * 0.15,
-                      child: ImageFiltered(
-                        imageFilter:
-                            ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-                        child: CachedNetworkImage(
-                          imageUrl: imageUrl,
-                          fit: BoxFit.cover,
-                          errorWidget: (_, __, ___) =>
-                              const SizedBox.shrink(),
+                      child: RepaintBoundary(
+                        // Bake the 28-sigma blur into a cached texture once;
+                        // the scroll-driven Transform.scale above then just
+                        // pans/zooms it, instead of re-blurring the header
+                        // every collapse frame.
+                        child: ImageFiltered(
+                          imageFilter:
+                              ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                          child: CachedNetworkImage(
+                            imageUrl: imageUrl,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 320,
+                            errorWidget: (_, __, ___) =>
+                                const SizedBox.shrink(),
+                          ),
                         ),
                       ),
                     ),
@@ -305,6 +312,8 @@ class _ArtistHero extends StatelessWidget {
                                       width: 156,
                                       height: 156,
                                       fit: BoxFit.cover,
+                                      memCacheWidth: 468,
+                                      memCacheHeight: 468,
                                       errorWidget: (_, __, ___) => Container(
                                         width: 156,
                                         height: 156,
