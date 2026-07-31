@@ -46,6 +46,7 @@ class _MainShellState extends ConsumerState<MainShell>
   void dispose() {
     _hoistGeneration++;
     _isForeground = false;
+    ref.read(browserBackgroundHandoffProvider.notifier).state = false;
     ref.read(browserActiveProvider.notifier).state = false;
     final resumeRequest = ref.read(browserResumeRequestProvider);
     resumeRequest?.complete(false);
@@ -74,6 +75,20 @@ class _MainShellState extends ConsumerState<MainShell>
   String? _warmedForVideoId;
   String? _warmingForVideoId;
   int _warmRequest = 0;
+  Future<void>? _warmTask;
+
+  /// Keeps the original in-flight warm future for a video. Repeated WebView
+  /// URL notifications for the same watch page must not replace it with an
+  /// already-completed no-op future while a background handoff is waiting.
+  void _scheduleWarmForBrowse(String? urlStr) {
+    if (urlStr == null || urlStr.isEmpty) return;
+    final uri = Uri.tryParse(urlStr);
+    if (uri == null) return;
+    final id = _extractVideoId(uri);
+    if (id == null) return;
+    if (_warmingForVideoId == id && _warmTask != null) return;
+    _warmTask = _maybeWarmForBrowse(urlStr);
+  }
 
   /// Resolve the track and native audio URL while the Browse page is still in
   /// the foreground. Source/player state is committed only if a later
@@ -115,6 +130,7 @@ class _MainShellState extends ConsumerState<MainShell>
     if (kIsWeb) return;
     if (state == AppLifecycleState.resumed) {
       _isForeground = true;
+      ref.read(browserBackgroundHandoffProvider.notifier).state = false;
       ref.read(browserActiveProvider.notifier).state =
           _index == _browseTabIndex;
       final generation = _hoistGeneration;
@@ -126,8 +142,11 @@ class _MainShellState extends ConsumerState<MainShell>
       return;
     }
     _isForeground = false;
-    ref.read(browserActiveProvider.notifier).state = false;
-    if (_index != _browseTabIndex) return;
+    if (_index != _browseTabIndex) {
+      ref.read(browserBackgroundHandoffProvider.notifier).state = false;
+      ref.read(browserActiveProvider.notifier).state = false;
+      return;
+    }
     final urlStr = ref.read(browserCurrentUrlProvider);
     if (urlStr == null || urlStr.isEmpty) return;
     Uri uri;
@@ -142,6 +161,7 @@ class _MainShellState extends ConsumerState<MainShell>
     final generation = ++_hoistGeneration;
     _lastHoistedId = id;
     _hoistedFromSeconds = ref.read(browserVideoPositionProvider);
+    ref.read(browserBackgroundHandoffProvider.notifier).state = true;
     _hoistTask = _resumeHoist(id, _hoistedFromSeconds, generation);
   }
 
@@ -157,8 +177,16 @@ class _MainShellState extends ConsumerState<MainShell>
   ) async {
     final handler = ref.read(audioHandlerProvider);
     final startAt = Duration(milliseconds: (fromSeconds * 1000).round());
+    var started = false;
     try {
-      var started = false;
+      if (_warmingForVideoId == videoId && _warmTask != null) {
+        await _warmTask!.timeout(
+          const Duration(seconds: 3),
+          onTimeout: () {},
+        );
+        if (generation != _hoistGeneration || _isForeground) return;
+      }
+
       if (_warmedForVideoId == videoId) {
         started = await handler.resumeWarmedHoist(
           videoId: videoId,
@@ -186,6 +214,13 @@ class _MainShellState extends ConsumerState<MainShell>
         if (started) await ref.read(libraryProvider).recordPlay(track);
       }
 
+      if (started && generation == _hoistGeneration && !_isForeground) {
+        // Native playback is now audible. Only at this point pause the WebView
+        // and end the handoff gate, eliminating the previous silence window.
+        ref.read(browserActiveProvider.notifier).state = false;
+        ref.read(browserBackgroundHandoffProvider.notifier).state = false;
+      }
+
       if (started &&
           generation == _hoistGeneration &&
           !_isForeground &&
@@ -203,6 +238,17 @@ class _MainShellState extends ConsumerState<MainShell>
       }
     } catch (e) {
       debugPrint('[Hoist] resume failed: $e');
+    } finally {
+      if (!started &&
+          generation == _hoistGeneration &&
+          _lastHoistedId == videoId) {
+        // A cancelled/failed transfer must be retryable on the next lifecycle
+        // event. Keep the WebView unpaused because native audio never became
+        // the audible owner.
+        _lastHoistedId = null;
+        _hoistTask = null;
+        ref.read(browserBackgroundHandoffProvider.notifier).state = false;
+      }
     }
   }
 
@@ -247,7 +293,11 @@ class _MainShellState extends ConsumerState<MainShell>
 
     final handler = ref.read(audioHandlerProvider);
     final current = handler.currentTrack;
-    if (current == null || current.sourceVideoId != hoistedId) return;
+    if (current == null || current.sourceVideoId != hoistedId) {
+      _lastHoistedId = null;
+      _hoistTask = null;
+      return;
+    }
 
     // Ask the WebView to seek and play, and require an acknowledgement that
     // playback really started. If Chromium is suspended or rejects play(),
@@ -411,7 +461,7 @@ class _MainShellState extends ConsumerState<MainShell>
     // resolve → set-source → play chain that Android 14+ can block
     // from a paused-app state.
     ref.listen<String?>(browserCurrentUrlProvider, (_, next) {
-      _maybeWarmForBrowse(next);
+      _scheduleWarmForBrowse(next);
     });
 
     // Hide the mini player on the Browse tab so it doesn't sit on top
@@ -431,10 +481,11 @@ class _MainShellState extends ConsumerState<MainShell>
         children: [
           if (showMiniPlayer) const MiniPlayer(),
           NavigationBar(
-            animationDuration: const Duration(milliseconds: 400),
+            animationDuration: const Duration(milliseconds: 240),
             selectedIndex: _index,
             onDestinationSelected: (i) {
               _visited.add(i);
+              ref.read(browserBackgroundHandoffProvider.notifier).state = false;
               ref.read(browserActiveProvider.notifier).state =
                   !kIsWeb && _isForeground && i == _browseTabIndex;
               setState(() => _index = i);

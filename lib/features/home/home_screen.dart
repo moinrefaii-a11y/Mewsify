@@ -36,7 +36,9 @@ class HomeScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final trending = ref.watch(trendingProvider);
     final madeForYou = ref.watch(madeForYouProvider);
-    final currentTrack = ref.watch(currentTrackProvider).valueOrNull;
+    final currentTrackId = ref.watch(
+      currentTrackProvider.select((value) => value.valueOrNull?.id),
+    );
 
     return SafeArea(
       child: RefreshIndicator(
@@ -57,7 +59,7 @@ class HomeScreen extends ConsumerWidget {
             // resume. Snapshotted like Recently played so it doesn't
             // reshuffle under the finger.
             SliverToBoxAdapter(
-              child: _QuickAccessGrid(currentTrackId: currentTrack?.id),
+              child: _QuickAccessGrid(currentTrackId: currentTrackId),
             ),
 
             // Recently played — snapshotted once per session so tapping
@@ -65,7 +67,7 @@ class HomeScreen extends ConsumerWidget {
             // live-reshuffle was the confusing "clicked X, Y jumps"
             // behaviour). Refreshes on pull-to-refresh.
             SliverToBoxAdapter(
-              child: _RecentlyPlayed(currentTrackId: currentTrack?.id),
+              child: _RecentlyPlayed(currentTrackId: currentTrackId),
             ),
 
             // Browse / mood tiles
@@ -92,7 +94,7 @@ class HomeScreen extends ConsumerWidget {
                         title: 'Made for you',
                         subtitle: 'Based on what you played recently',
                         tracks: tracks,
-                        currentTrackId: currentTrack?.id,
+                        currentTrackId: currentTrackId,
                         size: _CarouselSize.large,
                       );
                     },
@@ -106,12 +108,13 @@ class HomeScreen extends ConsumerWidget {
               child: ValueListenableBuilder(
                 valueListenable: Hive.box<Track>('favorites').listenable(),
                 builder: (_, __, ___) {
-                  final favs = ref.read(libraryProvider).favorites.take(12).toList();
+                  final favs =
+                      ref.read(libraryProvider).favorites.take(12).toList();
                   if (favs.isEmpty) return const SizedBox.shrink();
                   return _Carousel(
                     title: 'Your favorites',
                     tracks: favs,
-                    currentTrackId: currentTrack?.id,
+                    currentTrackId: currentTrackId,
                   );
                 },
               ),
@@ -125,7 +128,7 @@ class HomeScreen extends ConsumerWidget {
               itemCount: _feeds.length,
               itemBuilder: (_, i) => _CategoryFeed(
                 feed: _feeds[i],
-                currentTrackId: currentTrack?.id,
+                currentTrackId: currentTrackId,
               ),
             ),
 
@@ -144,7 +147,10 @@ class HomeScreen extends ConsumerWidget {
                   child: Text(
                     'Could not load trending: $e',
                     style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.65),
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurface
+                          .withValues(alpha: 0.65),
                     ),
                   ),
                 ),
@@ -157,7 +163,10 @@ class HomeScreen extends ConsumerWidget {
                       child: Text(
                         'Trending feed is empty right now. Pull to refresh.',
                         style: TextStyle(
-                          color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurface
+                              .withValues(alpha: 0.6),
                         ),
                       ),
                     ),
@@ -169,7 +178,7 @@ class HomeScreen extends ConsumerWidget {
                     final t = tracks[i];
                     return TrackTile(
                       track: t,
-                      isPlaying: currentTrack?.id == t.id,
+                      isPlaying: currentTrackId == t.id,
                       onTap: () {
                         ref.read(audioHandlerProvider).playWithAutoplay(t);
                         ref.read(libraryProvider).recordPlay(t);
@@ -254,7 +263,10 @@ class _Greeting extends ConsumerWidget {
               gradient: LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
-                colors: [scheme.primary, Color.lerp(scheme.primary, Colors.tealAccent, 0.5)!],
+                colors: [
+                  scheme.primary,
+                  Color.lerp(scheme.primary, Colors.tealAccent, 0.5)!
+                ],
               ),
               borderRadius: BorderRadius.circular(10),
               boxShadow: [
@@ -265,7 +277,8 @@ class _Greeting extends ConsumerWidget {
                 ),
               ],
             ),
-            child: const Icon(Icons.graphic_eq_rounded, color: Colors.white, size: 22),
+            child: const Icon(Icons.graphic_eq_rounded,
+                color: Colors.white, size: 22),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -294,7 +307,8 @@ class _Greeting extends ConsumerWidget {
             ),
           ),
           IconButton(
-            icon: Icon(Icons.notifications_none_rounded, color: scheme.onSurface),
+            icon:
+                Icon(Icons.notifications_none_rounded, color: scheme.onSurface),
             onPressed: () {},
           ),
           IconButton(
@@ -510,8 +524,7 @@ class _ArtistAvatar extends ConsumerWidget {
               clipBehavior: Clip.antiAlias,
               child: url == null
                   ? Icon(Icons.person,
-                      size: 44,
-                      color: scheme.onSurface.withValues(alpha: 0.4))
+                      size: 44, color: scheme.onSurface.withValues(alpha: 0.4))
                   : Image.network(
                       url,
                       fit: BoxFit.cover,
@@ -529,8 +542,7 @@ class _ArtistAvatar extends ConsumerWidget {
               maxLines: 1,
               textAlign: TextAlign.center,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                  fontSize: 12, fontWeight: FontWeight.w600),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
             ),
           ],
         ),
@@ -551,14 +563,21 @@ class _SectionHeader extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, letterSpacing: -0.4)),
+          Text(title,
+              style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.4)),
           if (subtitle != null) ...[
             const SizedBox(height: 2),
             Text(
               subtitle!,
               style: TextStyle(
                 fontSize: 12,
-                color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6),
+                color: Theme.of(context)
+                    .colorScheme
+                    .onSurface
+                    .withValues(alpha: 0.6),
               ),
             ),
           ],
@@ -654,10 +673,9 @@ class _CarouselCard extends ConsumerWidget {
                         child: Center(
                           child: Consumer(
                             builder: (context, ref, _) {
-                              final playing = ref
-                                      .watch(isPlayingProvider)
-                                      .valueOrNull ??
-                                  false;
+                              final playing =
+                                  ref.watch(isPlayingProvider).valueOrNull ??
+                                      false;
                               return EqIndicator(
                                 size: 28,
                                 color: scheme.primary,

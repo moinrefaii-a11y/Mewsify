@@ -19,6 +19,8 @@ import '../models/track.dart';
 ///   videos   → music.youtube.com (videos filter — music videos)
 ///   artists  → music.youtube.com (artists filter)
 class PipedSource {
+  static final RegExp _youtubeVideoId = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
   static const _ytSearchUrl =
       'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
   static const _ytMusicSearchUrl =
@@ -123,7 +125,14 @@ class PipedSource {
       if (res.statusCode != 200) return const [];
       final data = json.decode(res.body) as Map<String, dynamic>;
       final channelTitle = _extractChannelTitle(data) ?? '';
-      var tracks = _parseYoutube(data, limit: limit);
+      var tracks = _parseYoutube(data, limit: limit * 2)
+          .where(
+            (track) =>
+                track.id.startsWith('yt:') &&
+                _youtubeVideoId.hasMatch(track.sourceVideoId),
+          )
+          .take(limit)
+          .toList(growable: false);
       // Backfill artist from the channelMetadataRenderer title.
       if (channelTitle.isNotEmpty) {
         tracks = tracks
@@ -193,7 +202,8 @@ class PipedSource {
         final more = await _http
             .post(Uri.parse(_ytSearchUrl),
                 headers: _ytHeaders,
-                body: json.encode({'context': _ytContext, 'continuation': token}))
+                body:
+                    json.encode({'context': _ytContext, 'continuation': token}))
             .timeout(const Duration(seconds: 12));
         if (more.statusCode != 200) break;
         data = json.decode(more.body) as Map<String, dynamic>;
@@ -230,8 +240,8 @@ class PipedSource {
       if (node is Map<String, dynamic>) {
         final cont = node['continuationItemRenderer'];
         if (cont is Map<String, dynamic>) {
-          final cmd = ((cont['continuationEndpoint'] as Map?)?[
-              'continuationCommand']) as Map?;
+          final cmd = ((cont['continuationEndpoint']
+              as Map?)?['continuationCommand']) as Map?;
           final t = cmd?['token']?.toString();
           if (t != null && t.isNotEmpty) {
             token = t;
@@ -341,8 +351,8 @@ class PipedSource {
 
       // View count + upload date subtitle → stashed on `album`.
       String subtitle = '';
-      final rows = ((metaVm['metadata'] as Map?)
-          ?['contentMetadataViewModel']?['metadataRows']) as List?;
+      final rows = ((metaVm['metadata'] as Map?)?['contentMetadataViewModel']
+          ?['metadataRows']) as List?;
       if (rows != null && rows.isNotEmpty) {
         final parts =
             (rows.first as Map?)?['metadataParts'] as List? ?? const [];
@@ -391,8 +401,7 @@ class PipedSource {
       // Thumbnails come back as a list of {url, width, height} at
       // increasing sizes — take the last (biggest).
       String thumb = '';
-      final thumbs =
-          ((ch['thumbnail'] as Map?)?['thumbnails']) as List?;
+      final thumbs = ((ch['thumbnail'] as Map?)?['thumbnails']) as List?;
       if (thumbs != null && thumbs.isNotEmpty) {
         final raw = (thumbs.last as Map)['url']?.toString() ?? '';
         // Rewrite the "=s##-c-k..." size suffix to force a big fetch.
@@ -403,10 +412,9 @@ class PipedSource {
         if (thumb.startsWith('//')) thumb = 'https:$thumb';
       }
 
-      final subCountText =
-          (ch['videoCountText']?['simpleText'])?.toString() ??
-              (ch['subscriberCountText']?['simpleText'])?.toString() ??
-              '';
+      final subCountText = (ch['videoCountText']?['simpleText'])?.toString() ??
+          (ch['subscriberCountText']?['simpleText'])?.toString() ??
+          '';
 
       return Track(
         id: 'ytch:$channelId',
@@ -432,8 +440,8 @@ class PipedSource {
           ? (titleRuns.first['text']?.toString() ?? '')
           : (v['title']?['simpleText']?.toString() ?? '');
 
-      final ownerRuns = (v['ownerText']?['runs'] ??
-          v['longBylineText']?['runs']) as List?;
+      final ownerRuns =
+          (v['ownerText']?['runs'] ?? v['longBylineText']?['runs']) as List?;
       final artist = ownerRuns != null && ownerRuns.isNotEmpty
           ? (ownerRuns.first['text']?.toString() ?? 'Unknown')
           : 'Unknown';
@@ -464,7 +472,9 @@ class PipedSource {
   Duration _parseDurationString(String s) {
     if (s.isEmpty) return Duration.zero;
     final parts = s.split(':').map(int.tryParse).whereType<int>().toList();
-    if (parts.length == 2) return Duration(minutes: parts[0], seconds: parts[1]);
+    if (parts.length == 2) {
+      return Duration(minutes: parts[0], seconds: parts[1]);
+    }
     if (parts.length == 3) {
       return Duration(hours: parts[0], minutes: parts[1], seconds: parts[2]);
     }
@@ -522,7 +532,8 @@ class PipedSource {
         if (added == 0) break;
       }
 
-      debugPrint('[YT-Music] parsed ${tracks.length} items ($pages extra pages)');
+      debugPrint(
+          '[YT-Music] parsed ${tracks.length} items ($pages extra pages)');
       return tracks;
     } catch (e) {
       debugPrint('[YT-Music] error: $e');
@@ -568,15 +579,15 @@ class PipedSource {
       final titleRun = firstRuns.first as Map<String, dynamic>;
       final title = titleRun['text']?.toString() ?? '';
       final videoId = ((((titleRun['navigationEndpoint']
-                  as Map?)?['watchEndpoint']) as Map?)?['videoId']) as String?;
+          as Map?)?['watchEndpoint']) as Map?)?['videoId']) as String?;
       if (videoId == null || videoId.isEmpty) return null;
 
       String artist = 'Unknown';
       Duration duration = Duration.zero;
       if (flexColumns.length > 1) {
-        final secondText = (flexColumns[1] as Map<String, dynamic>)
-                ['musicResponsiveListItemFlexColumnRenderer']
-            ?['text'] as Map<String, dynamic>?;
+        final secondText = (flexColumns[1] as Map<String, dynamic>)[
+                'musicResponsiveListItemFlexColumnRenderer']?['text']
+            as Map<String, dynamic>?;
         final secondRuns = secondText?['runs'] as List?;
         if (secondRuns != null && secondRuns.isNotEmpty) {
           final candidates = secondRuns
@@ -599,8 +610,9 @@ class PipedSource {
       }
 
       String thumb = 'https://i.ytimg.com/vi/$videoId/hq720.jpg';
-      final thumbnails = (((item['thumbnail'] as Map?)?['musicThumbnailRenderer']
-                  as Map?)?['thumbnail'] as Map?)?['thumbnails'] as List?;
+      final thumbnails =
+          (((item['thumbnail'] as Map?)?['musicThumbnailRenderer']
+              as Map?)?['thumbnail'] as Map?)?['thumbnails'] as List?;
       if (thumbnails != null && thumbnails.isNotEmpty) {
         final last = thumbnails.last as Map<String, dynamic>;
         final raw = last['url']?.toString() ?? thumb;

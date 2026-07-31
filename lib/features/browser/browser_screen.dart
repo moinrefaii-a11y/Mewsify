@@ -72,15 +72,19 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     ref.read(youtubeSourceProvider).prewarmAudioUrl(id);
   }
 
-  Future<void> _setBrowseActive(bool active) async {
+  Future<void> _setBrowseActive(
+    bool active, {
+    bool pauseVideo = true,
+  }) async {
     final controller = _controller;
     if (controller == null) return;
-    if (!active) {
+    if (!active && pauseVideo) {
       ref.read(browserVideoPositionProvider.notifier).state = 0;
     }
     try {
       await controller.evaluateJavascript(
-        source: 'window.__mewsifySetBrowseActive?.call(null, $active);',
+        source:
+            'window.__mewsifySetBrowseActive?.call(null, $active, $pauseVideo);',
       );
     } catch (_) {
       // Navigation can replace the page while activation is being applied.
@@ -313,23 +317,34 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
           reportPosition();
         }
 
-        window.__mewsifySetBrowseActive = function(active) {
+        window.__mewsifySetBrowseActive = function(active, pauseVideo) {
           window.__mewsifyBrowseActive = !!active;
           if (window.__mewsifyBrowseActive) {
             startTimers();
           } else {
-            stopTimers(true);
+            stopTimers(pauseVideo !== false);
           }
         };
       })();
     ''');
-    await _setBrowseActive(ref.read(browserActiveProvider));
+    final handoff = ref.read(browserBackgroundHandoffProvider);
+    await _setBrowseActive(
+      handoff ? false : ref.read(browserActiveProvider),
+      pauseVideo: !handoff,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     ref.listen<bool>(browserActiveProvider, (_, active) {
       unawaited(_setBrowseActive(active));
+    });
+    ref.listen<bool>(browserBackgroundHandoffProvider, (_, handoff) {
+      if (handoff) {
+        unawaited(_setBrowseActive(false, pauseVideo: false));
+      } else if (ref.read(browserActiveProvider)) {
+        unawaited(_setBrowseActive(true));
+      }
     });
     ref.listen<BrowserResumeRequest?>(browserResumeRequestProvider, (_, next) {
       if (next != null) unawaited(_resumeBrowserVideo(next));
@@ -408,6 +423,7 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                   handlerName: 'onBrowseVideoPos',
                   callback: (args) {
                     if (!ref.read(browserActiveProvider) ||
+                        ref.read(browserBackgroundHandoffProvider) ||
                         !_isTrustedYouTubeUri(_currentUri) ||
                         args.length < 4 ||
                         args[0] is! num ||

@@ -1,5 +1,3 @@
-import 'dart:ui' as ui;
-
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -32,13 +30,8 @@ class PlayerScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // NOTE: deliberately do NOT watch progressProvider here. Position
-    // ticks fire several times a second; watching them at this level
-    // rebuilt the whole screen — including the heavy blurred backdrop
-    // and its drift animation — on every tick, which is what made the
-    // mini→full-player transition flutter/stutter before settling.
-    // Only _Scrubber and _Transport consume progress, and they watch it
-    // themselves so a tick repaints just those small widgets.
+    // Only the scrubber consumes position updates; play/pause state uses the
+    // dedicated playing stream so progress ticks never rebuild larger areas.
     final trackAsync = ref.watch(currentTrackProvider);
 
     return Scaffold(
@@ -197,18 +190,8 @@ class _BlurredBackdrop extends ConsumerStatefulWidget {
   ConsumerState<_BlurredBackdrop> createState() => _BlurredBackdropState();
 }
 
-class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
-    with SingleTickerProviderStateMixin {
+class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop> {
   late Future<MelodyPalette> _paletteFuture;
-
-  // Slow "canvas" drift — a heavily-blurred copy of the album art
-  // gently pans + zooms behind the palette gradient, so the player
-  // feels alive like Spotify's Canvas without the cost/risk of playing
-  // a real looping video. One controller, GPU transforms only.
-  late final AnimationController _drift = AnimationController(
-    vsync: this,
-    duration: const Duration(seconds: 18),
-  )..repeat(reverse: true);
 
   @override
   void initState() {
@@ -225,12 +208,6 @@ class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
   }
 
   @override
-  void dispose() {
-    _drift.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final base = Theme.of(context).colorScheme.surface;
     final flowing = ref.watch(flowingGradientProvider);
@@ -238,8 +215,9 @@ class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
       future: _paletteFuture,
       builder: (context, snap) {
         final palette = snap.data;
-        // PRO: animated flowing gradient. Cross-fade in once the palette
-        // resolves so there's no hard pop from the fallback base color.
+        // The shader remains an explicit opt-in. The default backdrop is a
+        // static tonal gradient so opening Now Playing does no full-screen
+        // blur, image filtering, or continuous animation work.
         if (flowing) {
           return AnimatedSwitcher(
             duration: const Duration(milliseconds: 700),
@@ -252,64 +230,23 @@ class _BlurredBackdropState extends ConsumerState<_BlurredBackdrop>
                   ),
           );
         }
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            // Drifting blurred artwork "canvas".
-            if (widget.url.isNotEmpty)
-              AnimatedBuilder(
-                animation: _drift,
-                builder: (context, child) {
-                  final t = Curves.easeInOut.transform(_drift.value);
-                  return Transform.scale(
-                    scale: 1.3 + t * 0.15,
-                    child: Transform.translate(
-                      offset: Offset((t - 0.5) * 30, (t - 0.5) * 40),
-                      child: child,
-                    ),
-                  );
-                },
-                // RepaintBoundary is the key perf move here: it forces
-                // Impeller to rasterize the expensive 40-sigma blur ONCE
-                // into a cached texture. The drifting Transform above then
-                // just pans/zooms that cached texture each frame (a cheap
-                // GPU op) instead of recomputing a full-screen Gaussian
-                // blur every frame — full visual quality, near-zero cost.
-                child: RepaintBoundary(
-                  child: ImageFiltered(
-                    imageFilter: ui.ImageFilter.blur(sigmaX: 40, sigmaY: 40),
-                    child: CachedNetworkImage(
-                      imageUrl: widget.url,
-                      fit: BoxFit.cover,
-                      // The blur destroys detail anyway — decode small.
-                      memCacheWidth: 320,
-                      errorWidget: (_, __, ___) => const SizedBox.shrink(),
-                    ),
-                  ),
-                ),
-              ),
-            // Palette gradient scrim on top — tints the canvas to the
-            // dominant color and fades into the page background so the
-            // controls stay readable.
-            AnimatedContainer(
-              duration: const Duration(milliseconds: 600),
-              curve: Curves.easeOut,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  stops: const [0.0, 0.45, 1.0],
-                  colors: [
-                    (palette?.primary ?? base).withValues(alpha: 0.72),
-                    Color.lerp(palette?.secondary ?? base, base, 0.4)
-                            ?.withValues(alpha: 0.88) ??
-                        base,
+        return AnimatedContainer(
+          duration: const Duration(milliseconds: 600),
+          curve: Curves.easeOut,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.45, 1.0],
+              colors: [
+                (palette?.primary ?? base).withValues(alpha: 0.72),
+                Color.lerp(palette?.secondary ?? base, base, 0.4)
+                        ?.withValues(alpha: 0.88) ??
                     base,
-                  ],
-                ),
-              ),
+                base,
+              ],
             ),
-          ],
+          ),
         );
       },
     );
@@ -657,9 +594,9 @@ class _TransportState extends ConsumerState<_Transport>
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    // Watch progress here (not in the parent) so the play/pause state
-    // rebuilds only this transport row, not the whole player.
-    final playing = ref.watch(progressProvider).valueOrNull?.playing ?? false;
+    // The dedicated playing stream changes only when play state changes;
+    // position ticks remain isolated to the scrubber.
+    final playing = ref.watch(isPlayingProvider).valueOrNull ?? false;
     // Drive the play↔pause morph without a didUpdateWidget hop — sync the
     // controller to the latest playing state each build.
     if (playing &&

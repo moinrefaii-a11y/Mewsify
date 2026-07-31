@@ -36,106 +36,117 @@ class MiniPlayer extends ConsumerWidget {
     final base = Theme.of(context).colorScheme.surfaceContainerHigh;
     Color surface = base;
     if (track.thumbnailUrl.isNotEmpty) {
-      final pal = ref.watch(playerAccentProvider(track.thumbnailUrl)).valueOrNull;
+      final pal =
+          ref.watch(playerAccentProvider(track.thumbnailUrl)).valueOrNull;
       if (pal != null) {
         surface = Color.lerp(base, pal.secondary, 0.35) ?? base;
       }
     }
 
-    return RepaintBoundary(child: Material(
-      color: surface,
-      animationDuration: const Duration(milliseconds: 500),
-      child: InkWell(
-        onTap: () => _openPlayer(context),
-        child: GestureDetector(
-          onVerticalDragEnd: (details) {
-            final v = details.primaryVelocity ?? 0;
-            if (v < -250) {
-              _openPlayer(context);
-            } else if (v > 250) {
-              // Swipe down = dismiss the mini player (stop + clear).
-              handler.dismiss();
-            }
-          },
-          onHorizontalDragEnd: (details) {
-            final v = details.primaryVelocity ?? 0;
-            if (v < -250) {
-              handler.skipToNext();
-            } else if (v > 250) {
-              handler.skipToPrevious();
-            }
-          },
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const _MiniProgressBar(),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Row(
-                  children: [
-                    Hero(
-                      tag: 'now-playing-art',
-                      child: Material(
-                        type: MaterialType.transparency,
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(6),
-                          child: CachedNetworkImage(
-                            imageUrl: track.thumbnailUrl,
-                            width: 44,
-                            height: 44,
-                            fit: BoxFit.cover,
-                            // 44px tile → cap decode at 132px (≈3× DPR) so
-                            // we don't rasterize a full-res JPEG here.
-                            memCacheWidth: 132,
-                            memCacheHeight: 132,
-                            errorWidget: (_, __, ___) => const Icon(Icons.music_note),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          Text(
-                            track.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurface
-                                  .withValues(alpha: 0.6),
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+      child: RepaintBoundary(
+        child: Material(
+          color: surface,
+          borderRadius: BorderRadius.circular(12),
+          clipBehavior: Clip.antiAlias,
+          animationDuration: const Duration(milliseconds: 300),
+          child: InkWell(
+            onTap: () => _openPlayer(context),
+            child: GestureDetector(
+              onVerticalDragEnd: (details) {
+                final v = details.primaryVelocity ?? 0;
+                if (v < -250) {
+                  _openPlayer(context);
+                } else if (v > 250) {
+                  // Swipe down = dismiss the mini player (stop + clear).
+                  handler.dismiss();
+                }
+              },
+              onHorizontalDragEnd: (details) {
+                final v = details.primaryVelocity ?? 0;
+                if (v < -250) {
+                  handler.skipToNext();
+                } else if (v > 250) {
+                  handler.skipToPrevious();
+                }
+              },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const _MiniProgressBar(),
+                  Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Row(
+                      children: [
+                        Hero(
+                          tag: 'now-playing-art',
+                          child: Material(
+                            type: MaterialType.transparency,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(6),
+                              child: CachedNetworkImage(
+                                imageUrl: track.thumbnailUrl,
+                                width: 44,
+                                height: 44,
+                                fit: BoxFit.cover,
+                                // 44px tile → cap decode at 132px (≈3× DPR) so
+                                // we don't rasterize a full-res JPEG here.
+                                memCacheWidth: 132,
+                                memCacheHeight: 132,
+                                errorWidget: (_, __, ___) =>
+                                    const Icon(Icons.music_note),
+                              ),
                             ),
                           ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                track.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w600),
+                              ),
+                              Text(
+                                track.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurface
+                                      .withValues(alpha: 0.6),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const _MiniPlayPauseButton(),
+                        IconButton(
+                          icon: const Icon(Icons.skip_next),
+                          onPressed: () {
+                            HapticFeedback.lightImpact();
+                            handler.skipToNext();
+                          },
+                        ),
+                      ],
                     ),
-                    const _MiniPlayPauseButton(),
-                    IconButton(
-                      icon: const Icon(Icons.skip_next),
-                      onPressed: () {
-                        HapticFeedback.lightImpact();
-                        handler.skipToNext();
-                      },
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
-    ));
+    );
   }
 
   /// Spotify-style expand.
@@ -162,8 +173,8 @@ class MiniPlayer extends ConsumerWidget {
           final slide = Tween<Offset>(
             begin: const Offset(0, 1),
             end: Offset.zero,
-          ).animate(CurvedAnimation(
-              parent: animation, curve: Curves.easeOutCubic));
+          ).animate(
+              CurvedAnimation(parent: animation, curve: Curves.easeOutCubic));
           return SlideTransition(position: slide, child: child);
         },
       ),
@@ -249,7 +260,8 @@ class _MiniPlayPauseButton extends ConsumerStatefulWidget {
   const _MiniPlayPauseButton();
 
   @override
-  ConsumerState<_MiniPlayPauseButton> createState() => _MiniPlayPauseButtonState();
+  ConsumerState<_MiniPlayPauseButton> createState() =>
+      _MiniPlayPauseButtonState();
 }
 
 class _MiniPlayPauseButtonState extends ConsumerState<_MiniPlayPauseButton>
@@ -267,16 +279,18 @@ class _MiniPlayPauseButtonState extends ConsumerState<_MiniPlayPauseButton>
 
   @override
   Widget build(BuildContext context) {
-    final playing = ref.watch(progressProvider).valueOrNull?.playing ?? false;
+    final playing = ref.watch(isPlayingProvider).valueOrNull ?? false;
     final handler = ref.read(audioHandlerProvider);
 
     // Sync the morph controller to the latest state without over-driving
     // it every rebuild (a bare forward()/reverse() on each progress tick
     // restarted the animation and fought itself).
-    if (playing && _animCtrl.status != AnimationStatus.forward &&
+    if (playing &&
+        _animCtrl.status != AnimationStatus.forward &&
         _animCtrl.value != 1.0) {
       _animCtrl.forward();
-    } else if (!playing && _animCtrl.status != AnimationStatus.reverse &&
+    } else if (!playing &&
+        _animCtrl.status != AnimationStatus.reverse &&
         _animCtrl.value != 0.0) {
       _animCtrl.reverse();
     }

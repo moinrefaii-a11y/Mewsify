@@ -422,11 +422,24 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     final activeKey = _key(_controller.text, activeCategory);
     final loading = hasQuery && _loadingKeys.contains(activeKey);
 
+    final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(20, 20, 20, 12),
+            child: Text(
+              'Search',
+              style: TextStyle(
+                fontSize: 30,
+                fontWeight: FontWeight.w800,
+                letterSpacing: -0.8,
+              ),
+            ),
+          ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
             child: TextField(
               controller: _controller,
               focusNode: _focusNode,
@@ -434,8 +447,22 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
               onSubmitted: _submitSearch,
               textInputAction: TextInputAction.search,
               decoration: InputDecoration(
-                hintText: 'Search or paste a YouTube link',
-                prefixIcon: const Icon(Icons.search),
+                hintText: 'Search songs, videos, artists or paste a link',
+                prefixIcon: const Icon(Icons.search_rounded),
+                filled: true,
+                fillColor: scheme.surfaceContainerHigh,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(color: scheme.primary, width: 1.5),
+                ),
                 suffixIcon: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -443,9 +470,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                       tooltip: _listening ? 'Stop listening' : 'Voice search',
                       icon: Icon(
                         _listening ? Icons.mic : Icons.mic_none_outlined,
-                        color: _listening
-                            ? Theme.of(context).colorScheme.primary
-                            : null,
+                        color: _listening ? scheme.primary : null,
                       ),
                       onPressed: _toggleListening,
                     ),
@@ -456,7 +481,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
                     ),
                     if (hasQuery)
                       IconButton(
-                        icon: const Icon(Icons.close),
+                        tooltip: 'Clear search',
+                        icon: const Icon(Icons.close_rounded),
                         onPressed: () {
                           _controller.clear();
                           _onChanged('');
@@ -468,17 +494,29 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
             ),
           ),
           if (hasQuery)
-            TabBar(
-              controller: _tabs,
-              isScrollable: true,
-              labelStyle: const TextStyle(fontWeight: FontWeight.w700),
-              tabAlignment: TabAlignment.start,
-              tabs: const [
-                Tab(text: 'All'),
-                Tab(text: 'Songs'),
-                Tab(text: 'Videos'),
-                Tab(text: 'Artists'),
-              ],
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: TabBar(
+                controller: _tabs,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                dividerColor: Colors.transparent,
+                indicatorSize: TabBarIndicatorSize.tab,
+                indicator: BoxDecoration(
+                  color: scheme.primary,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                labelColor: scheme.onPrimary,
+                unselectedLabelColor: scheme.onSurface,
+                labelStyle: const TextStyle(fontWeight: FontWeight.w700),
+                splashBorderRadius: BorderRadius.circular(999),
+                tabs: const [
+                  Tab(height: 36, text: 'All'),
+                  Tab(height: 36, text: 'Songs'),
+                  Tab(height: 36, text: 'Videos'),
+                  Tab(height: 36, text: 'Artists'),
+                ],
+              ),
             ),
           if (loading) const LinearProgressIndicator(minHeight: 2),
           Expanded(
@@ -501,7 +539,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     final loading = _loadingKeys.contains(key);
     final error = _errorsByKey[key];
     final hasCompletedRequest = _resultsByKey.containsKey(key);
-    final currentTrack = ref.watch(currentTrackProvider).valueOrNull;
 
     if (loading && results.isEmpty) return const _SearchSkeleton();
     if (error != null && results.isEmpty) {
@@ -552,17 +589,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
             )),
           );
         }
-        return TrackTile(
-          track: t,
-          wide: true,
-          isPlaying: currentTrack?.id == t.id,
-          onTap: () {
-            ref.read(audioHandlerProvider).playWithAutoplay(t);
-            ref.read(libraryProvider).recordPlay(t);
-          },
-          onMore: () => TrackActionsSheet.show(context, t),
-          onLongPress: () => TrackActionsSheet.show(context, t),
-        );
+        return _SearchTrackTile(track: t);
       },
     );
   }
@@ -667,6 +694,33 @@ class _SearchScreenState extends ConsumerState<SearchScreen>
     _BrowseCategory('R&B', Color(0xFFAB47BC), 'rnb soul hits'),
     _BrowseCategory('Party', Color(0xFF66BB6A), 'party dance hits 2026'),
   ];
+}
+
+/// Keeps current-track updates local to the matching result row instead of
+/// rebuilding the complete Search screen and every tab body.
+class _SearchTrackTile extends ConsumerWidget {
+  final Track track;
+  const _SearchTrackTile({required this.track});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isCurrent = ref.watch(
+      currentTrackProvider.select(
+        (value) => value.valueOrNull?.id == track.id,
+      ),
+    );
+    return TrackTile(
+      track: track,
+      wide: true,
+      isPlaying: isCurrent,
+      onTap: () {
+        ref.read(audioHandlerProvider).playWithAutoplay(track);
+        ref.read(libraryProvider).recordPlay(track);
+      },
+      onMore: () => TrackActionsSheet.show(context, track),
+      onLongPress: () => TrackActionsSheet.show(context, track),
+    );
+  }
 }
 
 class _SearchSkeleton extends StatelessWidget {

@@ -299,6 +299,11 @@ final sleepTimerProvider = StreamProvider<Duration?>((ref) {
 /// cannot pause native music or consume frame time.
 final browserActiveProvider = StateProvider<bool>((_) => false);
 
+/// True only while a visible Browse video is being transferred to native
+/// background audio. BrowserScreen stops callbacks/timers but keeps the
+/// WebView audible until just_audio confirms playback, avoiding a silence gap.
+final browserBackgroundHandoffProvider = StateProvider<bool>((_) => false);
+
 /// Current URL the Browse tab's WebView is on. Used by the shell to
 /// hoist an in-browser YouTube video into the native audio queue when
 /// the app is backgrounded (so playback continues instead of stopping

@@ -24,19 +24,21 @@ class MelodyTheme {
   static ThemeData dark(Color seed) => _build(seed, Brightness.dark);
 
   static ThemeData _build(Color seed, Brightness brightness) {
-    final scheme = ColorScheme.fromSeed(seedColor: seed, brightness: brightness);
+    final scheme =
+        ColorScheme.fromSeed(seedColor: seed, brightness: brightness);
     final isDark = brightness == Brightness.dark;
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
-      scaffoldBackgroundColor: isDark ? const Color(0xFF0F0F10) : scheme.surface,
+      scaffoldBackgroundColor:
+          isDark ? const Color(0xFF0F0F10) : scheme.surface,
       // Modern, softer ripple on every tap surface.
       splashFactory: InkSparkle.splashFactory,
-      // Smooth, consistent screen transitions on both platforms (the
-      // zoom/fade builder feels lighter than the default slide push).
+      // Keep route changes lightweight: avoid scaling/compositing whole
+      // screens on Android, which is especially expensive over a WebView.
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
-          TargetPlatform.android: ZoomPageTransitionsBuilder(),
+          TargetPlatform.android: FadeUpwardsPageTransitionsBuilder(),
           TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
         },
       ),
@@ -73,7 +75,8 @@ class MelodyTheme {
       ),
       cardTheme: CardThemeData(
         elevation: 0,
-        color: isDark ? const Color(0xFF1A1A1D) : scheme.surfaceContainerHighest,
+        color:
+            isDark ? const Color(0xFF1A1A1D) : scheme.surfaceContainerHighest,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
       sliderTheme: SliderThemeData(
@@ -87,18 +90,21 @@ class MelodyTheme {
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           minimumSize: const Size.fromHeight(52),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
           textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: isDark ? const Color(0xFF1A1A1D) : scheme.surfaceContainerHighest,
+        fillColor:
+            isDark ? const Color(0xFF1A1A1D) : scheme.surfaceContainerHighest,
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(28),
           borderSide: BorderSide.none,
         ),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       ),
     );
   }

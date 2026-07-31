@@ -37,6 +37,7 @@ class _FlowingGradientState extends State<FlowingGradient>
   ui.FragmentShader? _shader;
   late final Ticker _ticker;
   final ValueNotifier<double> _seconds = ValueNotifier<double>(0);
+  int _lastFrameMicros = 0;
 
   // Process-wide cache so re-opening the player doesn't reload/recompile
   // the shader program.
@@ -46,7 +47,12 @@ class _FlowingGradientState extends State<FlowingGradient>
   void initState() {
     super.initState();
     _ticker = createTicker((elapsed) {
-      _seconds.value = elapsed.inMicroseconds / Duration.microsecondsPerSecond;
+      final micros = elapsed.inMicroseconds;
+      // The aurora changes slowly; 30 fps looks continuous while halving
+      // full-screen shader submissions on mid-range phones.
+      if (micros - _lastFrameMicros < 33333) return;
+      _lastFrameMicros = micros;
+      _seconds.value = micros / Duration.microsecondsPerSecond;
     });
     _loadShader();
   }

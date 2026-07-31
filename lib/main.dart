@@ -64,8 +64,8 @@ void _installDiagnosticHooks() {
 
 Future<void> main() async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
-  // Hold the native splash until our Flutter splash overlay takes over.
-  // Released in lib/features/splash/splash_overlay.dart's first frame.
+  // Keep the native branded splash until the first complete Flutter frame is
+  // rendered, then hand off directly without a second animated overlay.
   FlutterNativeSplash.preserve(widgetsBinding: binding);
 
   // Local storage for library, history, downloads and local-only insights.

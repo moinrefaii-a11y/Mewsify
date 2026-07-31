@@ -34,8 +34,14 @@ class ArtistScreen extends ConsumerStatefulWidget {
 }
 
 class _ArtistScreenState extends ConsumerState<ArtistScreen> {
+  static final RegExp _youtubeVideoId = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
   late Future<List<Track>> _future;
   Future<ChannelMeta?>? _channelMetaFuture;
+
+  bool _isPlayableVideo(Track track) =>
+      track.id.startsWith('yt:') &&
+      _youtubeVideoId.hasMatch(track.sourceVideoId);
 
   @override
   void initState() {
@@ -51,6 +57,9 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final currentTrackId = ref.watch(
+      currentTrackProvider.select((value) => value.valueOrNull?.id),
+    );
     return Scaffold(
       bottomNavigationBar: const MiniPlayer(),
       body: FutureBuilder<List<Track>>(
@@ -60,14 +69,12 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
             return const Center(child: CircularProgressIndicator());
           }
           final tracks = snap.data ?? [];
-          // If this is a real channel we trust the API's uploads
-          // straight through — no name filtering — because the channel
-          // definition IS the ground truth.
+          final playableTracks = tracks.where(_isPlayableVideo).toList();
           final theirTracks = widget.channelId != null
-              ? tracks
+              ? playableTracks
               : () {
                   final lowered = widget.artistName.toLowerCase();
-                  return tracks
+                  return playableTracks
                       .where((t) =>
                           t.artist.toLowerCase().contains(lowered) ||
                           lowered.contains(t.artist.toLowerCase()))
@@ -150,6 +157,7 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
                     return TrackTile(
                       track: t,
                       wide: true,
+                      isPlaying: currentTrackId == t.id,
                       onTap: () {
                         ref.read(audioHandlerProvider).playWithAutoplay(t);
                         ref.read(libraryProvider).recordPlay(t);
@@ -242,23 +250,8 @@ class _ArtistHero extends StatelessWidget {
               return Stack(
                 fit: StackFit.expand,
                 children: [
-                  // 1) Blurred artwork fills the whole header (parallax
-                  //    hero), tinted down so text stays legible.
-                  if (imageUrl.isNotEmpty)
-                    Transform.scale(
-                      // Slight over-scale + shift for a parallax feel as
-                      // the header collapses.
-                      scale: 1.1 + (1 - t) * 0.15,
-                      child: RepaintBoundary(
-                        child: CachedNetworkImage(
-                          imageUrl: imageUrl,
-                          fit: BoxFit.cover,
-                          memCacheWidth: 480,
-                          errorWidget: (_, __, ___) => const SizedBox.shrink(),
-                        ),
-                      ),
-                    ),
-                  // 2) Palette gradient scrim → fades into the page bg.
+                  // Spotify-style tonal header: the palette supplies depth
+                  // while a single avatar decode keeps scrolling lightweight.
                   DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
