@@ -4,7 +4,7 @@ import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart';
 
 import '../data/sources/youtube_source.dart';
-import 'audio_handler.dart';
+import 'playback_controller.dart';
 
 /// Receives links sent to the app by the OS (Android intent filter for
 /// youtube.com / youtu.be / mewsify://) and routes them to playback.
@@ -18,7 +18,7 @@ import 'audio_handler.dart';
 class DeepLinkService {
   DeepLinkService(this._audio, this._yt);
 
-  final MelodyAudioHandler _audio;
+  final PlaybackController _audio;
   final YouTubeSource _yt;
   final AppLinks _appLinks = AppLinks();
   StreamSubscription? _sub;

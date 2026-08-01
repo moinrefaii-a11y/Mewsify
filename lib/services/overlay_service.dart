@@ -3,7 +3,7 @@ import 'dart:io' show Platform;
 
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 
-import 'audio_handler.dart';
+import 'playback_controller.dart';
 
 /// Bridges the main app and the floating overlay window.
 ///
@@ -16,7 +16,7 @@ import 'audio_handler.dart';
 class OverlayService {
   OverlayService(this._audio);
 
-  final MelodyAudioHandler _audio;
+  final PlaybackController _audio;
   StreamSubscription<dynamic>? _commandSub;
   StreamSubscription? _trackSub;
   StreamSubscription? _playingSub;
@@ -101,7 +101,7 @@ class OverlayService {
     await FlutterOverlayWindow.shareData({
       'title': t?.title ?? 'MewSify',
       'artist': t?.artist ?? '',
-      'playing': _audio.rawPlayer.playing,
+      'playing': _audio.playing,
     });
   }
 }

@@ -4,6 +4,7 @@ import android.app.PictureInPictureParams
 import android.os.Build
 import android.util.Rational
 import com.ryanheise.audioservice.AudioServiceActivity
+import com.mewsify.app.smartmix.SmartMixPlugin
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
@@ -17,6 +18,9 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        if (!flutterEngine.plugins.has(SmartMixPlugin::class.java)) {
+            flutterEngine.plugins.add(SmartMixPlugin())
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, pipChannel)
             .setMethodCallHandler { call, result ->
                 when (call.method) {

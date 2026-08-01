@@ -7,7 +7,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../core/providers.dart';
 import '../../data/models/track.dart';
-import '../../services/audio_handler.dart';
+import '../../services/playback_controller.dart';
 import '../../services/palette_service.dart';
 import '../../services/pip_service.dart';
 import '../../widgets/flowing_gradient.dart';
@@ -633,7 +633,7 @@ class _ScrubberState extends ConsumerState<_Scrubber> {
 }
 
 class _Transport extends ConsumerStatefulWidget {
-  final MelodyAudioHandler handler;
+  final PlaybackController handler;
   const _Transport({required this.handler});
 
   @override
@@ -773,10 +773,12 @@ class _TransportState extends ConsumerState<_Transport>
 
   Future<void> _seekRelative(Duration delta) async {
     HapticFeedback.mediumImpact();
-    final player = widget.handler.rawPlayer;
-    final maxMs = player.duration?.inMilliseconds ?? 1 << 53;
-    final targetMs =
-        (player.position + delta).inMilliseconds.clamp(0, maxMs).toInt();
+    final duration = widget.handler.duration;
+    final maxMs = duration?.inMilliseconds ?? 1 << 53;
+    final targetMs = (widget.handler.position + delta)
+        .inMilliseconds
+        .clamp(0, maxMs)
+        .toInt();
     await widget.handler.seek(Duration(milliseconds: targetMs));
   }
 

@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:ui';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -16,8 +16,10 @@ import 'services/data_management_service.dart';
 import 'services/deep_link_service.dart';
 import 'services/diagnostic_service.dart';
 import 'services/listening_stats_service.dart';
+import 'services/native_smart_mix_handler.dart';
+import 'services/playback_controller.dart';
 
-late MelodyAudioHandler audioHandler;
+late PlaybackController audioHandler;
 late final YouTubeSource youtubeSource;
 late final DeepLinkService deepLinkService;
 late final ListeningStatsService listeningStatsService;
@@ -98,8 +100,25 @@ Future<void> main() async {
   // Background audio service. This sets up the foreground service on Android
   // and the audio session on iOS so playback survives backgrounding and
   // surfaces on the lock screen / notification shade.
-  audioHandler = await AudioService.init(
-    builder: () => MelodyAudioHandler(youtubeSource),
+  final nativeSmartMixSupported = !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+  final persistedNativeSmartMixEnabled = Hive.box('settings').get(
+        'nativeSmartMixEnabled',
+        defaultValue: false,
+      ) ==
+      true;
+  final nativeSmartMixEnabled =
+      nativeSmartMixSupported && persistedNativeSmartMixEnabled;
+  debugPrint(
+    '[PlaybackBackend] persistedNativeSmartMix='
+    '$persistedNativeSmartMixEnabled supported=$nativeSmartMixSupported '
+    'selected=${nativeSmartMixEnabled ? 'native-smart-mix' : 'legacy-just-audio'}',
+  );
+  audioHandler = await AudioService.init<PlaybackController>(
+    builder: () => nativeSmartMixEnabled
+        ? NativeSmartMixAudioHandler(youtubeSource)
+        : MelodyAudioHandler(youtubeSource),
     config: const AudioServiceConfig(
       androidNotificationChannelId: 'com.mewsify.audio',
       androidNotificationChannelName: 'MewSify Playback',
@@ -109,6 +128,10 @@ Future<void> main() async {
     ),
   );
   await audioHandler.ready;
+  debugPrint(
+    '[PlaybackBackend] ${audioHandler.runtimeType} '
+    'nativeSmartMix=${audioHandler.isNativeSmartMix}',
+  );
 
   // Observe playback for the full process lifetime so listening before the
   // profile screen opens is still counted accurately.

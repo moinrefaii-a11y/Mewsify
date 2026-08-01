@@ -1,8 +1,11 @@
+// ignore_for_file: annotate_overrides
+
 import 'dart:async';
 import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:hive/hive.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:rxdart/rxdart.dart';
@@ -10,6 +13,7 @@ import 'package:rxdart/rxdart.dart';
 import '../data/models/track.dart';
 import '../data/sources/youtube_source.dart';
 import 'init_serializer.dart';
+import 'playback_controller.dart';
 
 /// Reorders [queue] for shuffle: the current track and everything already
 /// played (indices `0..currentIndex`) stay put; only the *upcoming* tracks
@@ -61,8 +65,7 @@ List<Track> restoreOrder(List<Track> saved, List<Track> current) {
 ///     jarring-loud next track doesn't slam over a mellow current one
 ///   - Silent-intro detection (implicit — the concat source already
 ///     handles gapless if the audio itself starts quietly)
-class MelodyAudioHandler extends BaseAudioHandler
-    with QueueHandler, SeekHandler {
+class MelodyAudioHandler extends PlaybackController {
   MelodyAudioHandler(this._yt) {
     ready = _init();
   }
@@ -123,6 +126,12 @@ class MelodyAudioHandler extends BaseAudioHandler
   Timer? _crossfadeWatchdog;
   bool _crossfading = false;
 
+  /// A failed optional overlay transition is attempted only once for the
+  /// current queue edge. The main concatenating player remains responsible
+  /// for the reliable hard cut; retrying every 250 ms flooded iOS with the
+  /// same AVFoundation `Cannot Open` failure.
+  String? _failedCrossfadeAttemptKey;
+
   /// Lazy materialization work keyed by queue generation. Callers share and
   /// await the same future instead of treating an already-running resolve as
   /// complete, which previously made Next silently do nothing.
@@ -141,6 +150,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       <AudioSource, Object>{};
   int _playbackIntentGeneration = 0;
   Future<void>? _activeRecoveryMutation;
+  bool _closing = false;
 
   bool get _playbackRecoveryActive => _activeRecoveryGroups.isNotEmpty;
 
@@ -153,7 +163,12 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   void _markQueueStructureChanged() {
     _queueGeneration++;
+    _failedCrossfadeAttemptKey = null;
   }
+
+  String _crossfadeAttemptKey(int toIndex) =>
+      '$_queueGeneration:$_currentIndex:$toIndex:'
+      '${_queue[toIndex].sourceVideoId}';
 
   /// Monotonic token for playback-initiation requests. Calls that mutate the
   /// player source use this serializer so shared concat updates cannot overlap.
@@ -205,7 +220,11 @@ class MelodyAudioHandler extends BaseAudioHandler
     //   * fetch related tracks when the queue is near-empty
     _indexSub = _player.currentIndexStream.listen((index) {
       if (index == null) return;
+      final previousQueueIndex = _currentIndex;
       _syncNowPlayingFromSource();
+      if (_currentIndex != previousQueueIndex) {
+        _failedCrossfadeAttemptKey = null;
+      }
       _ensureUpcomingResolved();
       _maybeAppendRelated();
       _persistQueue();
@@ -414,7 +433,8 @@ class MelodyAudioHandler extends BaseAudioHandler
     bool forceRefresh = false,
   }) async {
     try {
-      final url = await _yt.resolveAudioUrl(
+      // Both playback backends must use an iOS-decodable AAC/MP4 URL.
+      final url = await _yt.resolvePlaybackAudioUrl(
         track.sourceVideoId,
         forceRefresh: forceRefresh,
       );
@@ -614,6 +634,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   }
 
   void _handlePlaybackError(Object error, StackTrace stackTrace) {
+    if (_closing) return;
     final failure = _capturePlaybackFailure();
     if (failure == null) return;
 
@@ -984,15 +1005,15 @@ class MelodyAudioHandler extends BaseAudioHandler
       if (seconds <= 0) return;
       final nextIdx = _currentIndex + 1;
       if (nextIdx >= _queue.length) return;
+      final attemptKey = _crossfadeAttemptKey(nextIdx);
+      if (_failedCrossfadeAttemptKey == attemptKey) return;
 
-      // Pre-warm the incoming track's stream URL a few seconds BEFORE the
-      // fade window opens, so the resolve inside _startCrossfade is a
-      // cache hit rather than a 1–3 s network stall that eats the whole
-      // fade (the most likely reason a fade "doesn't happen"). Fire once,
-      // in the run-up to the window.
+      // Pre-warm the incoming track's platform-compatible stream URL a few
+      // seconds BEFORE the fade window opens. iOS must never warm WebM/Opus
+      // for AVPlayer.
       final windowMs = seconds * 1000 + 300;
       if (rmMs > windowMs && rmMs <= windowMs + 4000) {
-        _yt.prewarmAudioUrl(_queue[nextIdx].sourceVideoId);
+        _yt.prewarmPlaybackAudioUrl(_queue[nextIdx].sourceVideoId);
       }
 
       // Only run the fade if there's a next item queued and we're
@@ -1064,6 +1085,7 @@ class MelodyAudioHandler extends BaseAudioHandler
     _crossfadeWatchdog?.cancel();
 
     final nextTrack = _queue[toIndex];
+    final attemptKey = _crossfadeAttemptKey(toIndex);
     _fadeDebug('firing → "${nextTrack.title}" (${durationSeconds}s)');
 
     await _ensureUpcomingResolved();
@@ -1086,7 +1108,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       // resolving it here can stall past the fade window — warn so the
       // debug overlay makes that visible.
       final resolveStart = DateTime.now();
-      final url = await _yt.resolveAudioUrl(nextTrack.sourceVideoId);
+      final url = await _yt.resolvePlaybackAudioUrl(nextTrack.sourceVideoId);
       final resolveMs = DateTime.now().difference(resolveStart).inMilliseconds;
       if (resolveMs > 400) {
         _fadeDebug(
@@ -1099,10 +1121,11 @@ class MelodyAudioHandler extends BaseAudioHandler
       await overlay.setVolume(0.0);
       await overlay.play();
     } catch (e) {
-      // A failed preload isn't user-actionable — the track will still
-      // play, just with a hard cut instead of a fade. Log it to the
-      // debug channel only; don't push a snackbar at every listener.
+      // The concat player will still perform the reliable hard cut. Suppress
+      // this optional overlay for the same queue edge instead of retrying the
+      // identical failing AVFoundation source four times per second.
       _fadeDebug('bail: could not preload next track: $e');
+      _failedCrossfadeAttemptKey = attemptKey;
       _crossfading = false;
       _scheduleCrossfade();
       return;
@@ -1267,7 +1290,13 @@ class MelodyAudioHandler extends BaseAudioHandler
     sleepTimer.add(duration);
     if (duration == null) return;
     _sleepTimerTask = Timer(duration, () {
-      pause();
+      unawaited(
+        pause().catchError((Object error) {
+          if (!_closing) {
+            debugPrint('[Player] sleep-timer pause failed: $error');
+          }
+        }),
+      );
       sleepTimer.add(null);
     });
   }
@@ -1278,15 +1307,26 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> play() async {
+    if (_closing) return;
     await _supersedePlaybackRecovery();
+    if (_closing) return;
     await _player.play();
   }
 
   @override
   Future<void> pause() async {
+    if (_closing) return;
     await _supersedePlaybackRecovery();
-    await _player.pause();
-    unawaited(_persistQueue());
+    if (_closing) return;
+    try {
+      await _player.pause();
+    } on MissingPluginException {
+      // Hot restart or handler teardown can unregister just_audio while a
+      // pause request is suspended behind a recovery mutation.
+      if (!_closing) rethrow;
+      return;
+    }
+    if (!_closing) unawaited(_persistQueue());
   }
 
   @override
@@ -1607,7 +1647,7 @@ class MelodyAudioHandler extends BaseAudioHandler
     }
 
     try {
-      final url = await _yt.resolveAudioUrl(track.sourceVideoId);
+      final url = await _yt.resolvePlaybackAudioUrl(track.sourceVideoId);
       if (request != _warmRequest) return false;
       _warmedTrack = track;
       _warmedUrl = url;
@@ -1711,6 +1751,10 @@ class MelodyAudioHandler extends BaseAudioHandler
   Stream<Duration> get positionStream => _player.positionStream;
   Stream<Duration?> get durationStream => _player.durationStream;
   Stream<bool> get playingStream => _player.playingStream;
+  bool get playing => _player.playing;
+  Duration get position => _player.position;
+  Duration? get duration => _player.duration;
+  bool get isNativeSmartMix => false;
   AudioPlayer get rawPlayer => _player;
   List<Track> get currentQueue => List.unmodifiable(_queue);
   int get currentIndex => _currentIndex;
@@ -1804,8 +1848,14 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// normal app session (the handler lives for the whole process), but
   /// prevents leaks if it's ever recreated (e.g. hot restart, tests).
   Future<void> onClose() async {
+    if (_closing) return;
+    _closing = true;
     _crossfadeWatchdog?.cancel();
     _sleepTimerTask?.cancel();
+    // Invalidate queued recovery work and let any active playlist mutation
+    // finish before just_audio unregisters its native method channel.
+    await _supersedePlaybackRecovery();
+    _activeRecoveryGroups.clear();
     await _eventSub?.cancel();
     await _stateSub?.cancel();
     await _indexSub?.cancel();
@@ -1865,16 +1915,3 @@ class _PlaybackFailure {
 class _RecoverySuperseded implements Exception {
   const _RecoverySuperseded();
 }
-
-class ProgressData {
-  final Duration position;
-  final Duration duration;
-  final bool playing;
-  const ProgressData({
-    required this.position,
-    required this.duration,
-    required this.playing,
-  });
-}
-
-enum PlaybackRepeat { off, all, one }

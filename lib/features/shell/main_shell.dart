@@ -9,6 +9,7 @@ import '../library/library_screen.dart';
 import '../profile/profile_screen.dart';
 import '../search/search_screen.dart';
 import '../../core/providers.dart';
+import '../../services/playback_controller.dart';
 import '../../widgets/mini_player.dart';
 
 import '../browser/browser_screen.dart';
@@ -36,6 +37,35 @@ class _MainShellState extends ConsumerState<MainShell>
 
   Timer? _updateCheckTimer;
   bool _updateDialogShown = false;
+  ScaffoldMessengerState? _scaffoldMessenger;
+  bool _contextActive = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _contextActive = true;
+    _scaffoldMessenger = ScaffoldMessenger.maybeOf(context);
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _contextActive = true;
+  }
+
+  @override
+  void deactivate() {
+    _contextActive = false;
+    super.deactivate();
+  }
+
+  void _showShellSnackBar(SnackBar snackBar) {
+    final messenger = _scaffoldMessenger;
+    if (!_contextActive || messenger == null || !messenger.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(snackBar);
+  }
 
   @override
   void initState() {
@@ -52,11 +82,16 @@ class _MainShellState extends ConsumerState<MainShell>
 
   @override
   void dispose() {
+    _contextActive = false;
+    _scaffoldMessenger = null;
     _updateCheckTimer?.cancel();
     _hoistGeneration++;
     _isForeground = false;
     ref.read(browserBackgroundHandoffProvider.notifier).state = false;
     ref.read(browserActiveProvider.notifier).state = false;
+    final pauseRequest = ref.read(browserPauseRequestProvider);
+    pauseRequest?.complete(false);
+    ref.read(browserPauseRequestProvider.notifier).state = null;
     final resumeRequest = ref.read(browserResumeRequestProvider);
     resumeRequest?.complete(false);
     ref.read(browserResumeRequestProvider.notifier).state = null;
@@ -117,13 +152,15 @@ class _MainShellState extends ConsumerState<MainShell>
 
     final request = ++_warmRequest;
     _warmingForVideoId = id;
+    final yt = ref.read(youtubeSourceProvider);
+    final handler = ref.read(audioHandlerProvider);
     try {
-      final yt = ref.read(youtubeSourceProvider);
       final track = await yt.getTrack(id);
-      if (request != _warmRequest) return;
-      final warmed =
-          await ref.read(audioHandlerProvider).prepareForBackgroundHoist(track);
-      if (request == _warmRequest && warmed) _warmedForVideoId = id;
+      if (!mounted || request != _warmRequest) return;
+      final warmed = await handler.prepareForBackgroundHoist(track);
+      if (mounted && request == _warmRequest && warmed) {
+        _warmedForVideoId = id;
+      }
     } catch (e) {
       debugPrint('[Shell] warm failed: $e');
       if (request == _warmRequest && _warmedForVideoId == id) {
@@ -170,8 +207,14 @@ class _MainShellState extends ConsumerState<MainShell>
     final generation = ++_hoistGeneration;
     _lastHoistedId = id;
     _hoistedFromSeconds = ref.read(browserVideoPositionProvider);
+    final previousPauseRequest = ref.read(browserPauseRequestProvider);
+    previousPauseRequest?.complete(false);
+    final pauseRequest = BrowserPauseRequest(videoId: id);
+    ref.read(browserPauseRequestProvider.notifier).state = pauseRequest;
+    ref.read(browserActiveProvider.notifier).state = false;
     ref.read(browserBackgroundHandoffProvider.notifier).state = true;
-    _hoistTask = _resumeHoist(id, _hoistedFromSeconds, generation);
+    _hoistTask =
+        _resumeHoist(id, _hoistedFromSeconds, generation, pauseRequest);
   }
 
   /// Fast path executed on app-going-background: assume the pipeline is
@@ -183,17 +226,38 @@ class _MainShellState extends ConsumerState<MainShell>
     String videoId,
     double fromSeconds,
     int generation,
+    BrowserPauseRequest pauseRequest,
   ) async {
     final handler = ref.read(audioHandlerProvider);
+    final yt = ref.read(youtubeSourceProvider);
+    final library = ref.read(libraryProvider);
+    final pauseRequestNotifier = ref.read(browserPauseRequestProvider.notifier);
+    final handoffNotifier = ref.read(browserBackgroundHandoffProvider.notifier);
     final startAt = Duration(milliseconds: (fromSeconds * 1000).round());
     var started = false;
     try {
+      // Never start app audio until the WebView acknowledges that its exact
+      // video is paused. This trades a short handoff gap for deterministic,
+      // single-owner AVAudioSession behavior.
+      final browserPaused = await pauseRequest.completed.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => false,
+      );
+      if (!browserPaused ||
+          !mounted ||
+          generation != _hoistGeneration ||
+          _isForeground) {
+        return;
+      }
+
       if (_warmingForVideoId == videoId && _warmTask != null) {
         await _warmTask!.timeout(
           const Duration(seconds: 3),
           onTimeout: () {},
         );
-        if (generation != _hoistGeneration || _isForeground) return;
+        if (!mounted || generation != _hoistGeneration || _isForeground) {
+          return;
+        }
       }
 
       if (_warmedForVideoId == videoId) {
@@ -201,53 +265,51 @@ class _MainShellState extends ConsumerState<MainShell>
           videoId: videoId,
           startAt: startAt,
         );
-        if (generation != _hoistGeneration) return;
+        if (!mounted || generation != _hoistGeneration) return;
         if (started) {
           final track = handler.currentTrack;
           if (track != null && track.sourceVideoId == videoId) {
-            await ref.read(libraryProvider).recordPlay(track);
+            await library.recordPlay(track);
           }
         }
       }
 
       if (!started) {
         // Slow path: warming was unavailable, failed, or was superseded.
-        final yt = ref.read(youtubeSourceProvider);
         final track = await yt.getTrack(videoId);
-        if (generation != _hoistGeneration || _isForeground) return;
+        if (!mounted || generation != _hoistGeneration || _isForeground) {
+          return;
+        }
         await handler.playWithAutoplay(track);
-        if (generation != _hoistGeneration) return;
+        if (!mounted || generation != _hoistGeneration) return;
         if (startAt > Duration.zero) await handler.seek(startAt);
-        started = await _waitForNativePlayback(videoId);
-        if (generation != _hoistGeneration) return;
-        if (started) await ref.read(libraryProvider).recordPlay(track);
+        started = await _waitForNativePlayback(videoId, handler);
+        if (!mounted || generation != _hoistGeneration) return;
+        if (started) await library.recordPlay(track);
       }
 
       if (started && generation == _hoistGeneration && !_isForeground) {
-        // Native playback is now audible. Only at this point pause the WebView
-        // and end the handoff gate, eliminating the previous silence window.
-        ref.read(browserActiveProvider.notifier).state = false;
-        ref.read(browserBackgroundHandoffProvider.notifier).state = false;
+        // Native playback starts only after the acknowledged WebView pause.
+        // End the handoff gate once the app backend is confirmed audible.
+        handoffNotifier.state = false;
       }
 
-      if (started &&
-          generation == _hoistGeneration &&
-          !_isForeground &&
-          mounted) {
+      if (started && generation == _hoistGeneration && !_isForeground) {
         final title = handler.currentTrack?.title ?? 'this video';
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text('Playing "$title" in background'),
-              duration: const Duration(seconds: 3),
-              behavior: SnackBarBehavior.floating,
-            ),
-          );
+        _showShellSnackBar(
+          SnackBar(
+            content: Text('Playing "$title" in background'),
+            duration: const Duration(seconds: 3),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       }
     } catch (e) {
       debugPrint('[Hoist] resume failed: $e');
     } finally {
+      if (identical(pauseRequestNotifier.state, pauseRequest)) {
+        pauseRequestNotifier.state = null;
+      }
       if (!started &&
           generation == _hoistGeneration &&
           _lastHoistedId == videoId) {
@@ -256,16 +318,17 @@ class _MainShellState extends ConsumerState<MainShell>
         // the audible owner.
         _lastHoistedId = null;
         _hoistTask = null;
-        ref.read(browserBackgroundHandoffProvider.notifier).state = false;
+        handoffNotifier.state = false;
       }
     }
   }
 
-  Future<bool> _waitForNativePlayback(String videoId) async {
-    final handler = ref.read(audioHandlerProvider);
+  Future<bool> _waitForNativePlayback(
+    String videoId,
+    PlaybackController handler,
+  ) async {
     bool isExpectedTrackPlaying() =>
-        handler.rawPlayer.playing &&
-        handler.currentTrack?.sourceVideoId == videoId;
+        handler.playing && handler.currentTrack?.sourceVideoId == videoId;
 
     if (isExpectedTrackPlaying()) return true;
     try {
@@ -308,59 +371,61 @@ class _MainShellState extends ConsumerState<MainShell>
       return;
     }
 
-    // Ask the WebView to seek and play, and require an acknowledgement that
-    // playback really started. If Chromium is suspended or rejects play(),
-    // native audio remains alive instead of leaving both players stopped.
-    final resumeSec = handler.rawPlayer.position.inMilliseconds / 1000.0;
-    final browserPlaying = await _seekBrowserVideoAndPlay(
-      videoId: hoistedId,
-      seconds: resumeSec,
-    );
-    if (!browserPlaying ||
-        !mounted ||
-        !_isForeground ||
-        generation != _hoistGeneration ||
-        _index != _browseTabIndex) {
-      return;
-    }
-
+    // Pause native audio before asking WebKit to resume. If WebKit rejects the
+    // request, restore native playback so there is at most a brief silence and
+    // never two audible owners.
+    final resumeSec = handler.position.inMilliseconds / 1000.0;
+    final wasPlaying = handler.playing;
     try {
       await handler.pause();
     } catch (_) {
       return;
     }
+
+    final browserPlaying = await _seekBrowserVideoAndPlay(
+      videoId: hoistedId,
+      seconds: resumeSec,
+    );
+    final transferStillCurrent = mounted &&
+        _isForeground &&
+        generation == _hoistGeneration &&
+        _index == _browseTabIndex;
+    if (!browserPlaying || !transferStillCurrent) {
+      if (wasPlaying && handler.currentTrack?.sourceVideoId == hoistedId) {
+        try {
+          await handler.play();
+        } catch (_) {}
+      }
+      return;
+    }
+
     _lastHoistedId = null; // allow another hoist next background
     _hoistTask = null;
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(
-            content: Text('Resumed video in Browse'),
-            duration: Duration(seconds: 2),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-    }
+    _showShellSnackBar(
+      const SnackBar(
+        content: Text('Resumed video in Browse'),
+        duration: Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   Future<bool> _seekBrowserVideoAndPlay({
     required String videoId,
     required double seconds,
   }) async {
-    final previous = ref.read(browserResumeRequestProvider);
+    final notifier = ref.read(browserResumeRequestProvider.notifier);
+    final previous = notifier.state;
     previous?.complete(false);
     final request = BrowserResumeRequest(videoId: videoId, seconds: seconds);
-    ref.read(browserResumeRequestProvider.notifier).state = request;
+    notifier.state = request;
     try {
       return await request.completed.timeout(
         const Duration(seconds: 3),
         onTimeout: () => false,
       );
     } finally {
-      if (identical(ref.read(browserResumeRequestProvider), request)) {
-        ref.read(browserResumeRequestProvider.notifier).state = null;
-      }
+      if (identical(notifier.state, request)) notifier.state = null;
     }
   }
 
@@ -466,15 +531,15 @@ class _MainShellState extends ConsumerState<MainShell>
 
   @override
   Widget build(BuildContext context) {
-    // Surface playback errors as snackbars.
+    // Surface playback errors as snackbars. Cache the messenger while this
+    // element is active; resolving an inherited widget from a deactivated
+    // context throws during route/application teardown.
     ref.listen(playerErrorProvider, (_, next) {
       final msg = next.valueOrNull;
       if (msg == null) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
-        );
+      _showShellSnackBar(
+        SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
+      );
     });
 
     // Pre-warm the native audio pipeline whenever the Browser tab

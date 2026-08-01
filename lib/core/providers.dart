@@ -14,7 +14,7 @@ import '../main.dart'
         diagnosticService,
         listeningStatsService,
         youtubeSource;
-import '../services/audio_handler.dart';
+import '../services/playback_controller.dart';
 import '../services/data_management_service.dart';
 import '../services/diagnostic_service.dart';
 import '../services/listening_stats_service.dart';
@@ -32,7 +32,7 @@ final libraryProvider =
     Provider<LibraryRepository>((ref) => LibraryRepository());
 
 final audioHandlerProvider =
-    Provider<MelodyAudioHandler>((ref) => audioHandler);
+    Provider<PlaybackController>((ref) => audioHandler);
 
 final listeningStatsServiceProvider =
     Provider<ListeningStatsService>((ref) => listeningStatsService);
@@ -300,8 +300,8 @@ final sleepTimerProvider = StreamProvider<Duration?>((ref) {
 final browserActiveProvider = StateProvider<bool>((_) => false);
 
 /// True only while a visible Browse video is being transferred to native
-/// background audio. BrowserScreen stops callbacks/timers but keeps the
-/// WebView audible until just_audio confirms playback, avoiding a silence gap.
+/// background audio. BrowserScreen stops callbacks/timers and acknowledges
+/// that the exact WebView video is paused before app audio may start.
 final browserBackgroundHandoffProvider = StateProvider<bool>((_) => false);
 
 /// Current URL the Browse tab's WebView is on. Used by the shell to
@@ -314,9 +314,28 @@ final browserCurrentUrlProvider = StateProvider<String?>((_) => null);
 /// Browse tab. The callback is activation- and video-identity-gated.
 final browserVideoPositionProvider = StateProvider<double>((_) => 0.0);
 
+/// One acknowledged WebView-to-native transfer. Native playback starts only
+/// after BrowserScreen confirms that the expected video element is paused, so
+/// the WebView and app backend never own audible playback concurrently.
+final class BrowserPauseRequest {
+  BrowserPauseRequest({required this.videoId});
+
+  final String videoId;
+  final Completer<bool> _completion = Completer<bool>();
+
+  Future<bool> get completed => _completion.future;
+
+  void complete(bool success) {
+    if (!_completion.isCompleted) _completion.complete(success);
+  }
+}
+
+final browserPauseRequestProvider =
+    StateProvider<BrowserPauseRequest?>((_) => null);
+
 /// One acknowledged native-audio-to-WebView handback. Native playback is
-/// paused only after BrowserScreen confirms that the expected video is
-/// actually playing, preventing both sides from ending up stopped.
+/// paused before BrowserScreen is asked to start the expected video, ensuring
+/// there is never a period with two audible playback owners.
 final class BrowserResumeRequest {
   BrowserResumeRequest({
     required this.videoId,

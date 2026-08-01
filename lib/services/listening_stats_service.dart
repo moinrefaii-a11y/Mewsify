@@ -4,7 +4,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:hive/hive.dart';
 
-import 'audio_handler.dart';
+import 'playback_controller.dart';
 
 /// Calendar ranges available in the listening statistics UI.
 enum StatisticsPeriod { day, week, month, all }
@@ -71,7 +71,7 @@ class ListeningStatsSnapshot {
   bool get isEmpty => listeningTime == Duration.zero && qualifiedPlays == 0;
 }
 
-/// Records playback without controlling or mutating [MelodyAudioHandler].
+/// Records playback without controlling or mutating [PlaybackController].
 ///
 /// Time is measured by a monotonic wall-time clock while the handler reports
 /// playing. Player positions are deliberately never used for elapsed time, so
@@ -96,7 +96,7 @@ class ListeningStatsService {
   static const String boxName = 'listening_stats';
   static const int _schemaVersion = 1;
 
-  final MelodyAudioHandler _audioHandler;
+  final PlaybackController _audioHandler;
   final Box<dynamic> _box;
   final int retainedDailyRecords;
   final Duration flushInterval;

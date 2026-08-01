@@ -31,6 +31,44 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
   bool _canGoBack = false;
   bool _loading = true;
   WebUri? _currentUri;
+  ScaffoldMessengerState? _scaffoldMessenger;
+  bool _contextActive = false;
+  int _playInAppGeneration = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _contextActive = true;
+    _scaffoldMessenger = ScaffoldMessenger.maybeOf(context);
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _contextActive = true;
+  }
+
+  @override
+  void deactivate() {
+    _contextActive = false;
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
+    _contextActive = false;
+    _scaffoldMessenger = null;
+    _playInAppGeneration++;
+    super.dispose();
+  }
+
+  void _showBrowserSnackBar(SnackBar snackBar) {
+    final messenger = _scaffoldMessenger;
+    if (!_contextActive || messenger == null || !messenger.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(snackBar);
+  }
 
   static final _videoIdPattern = RegExp(r'^[A-Za-z0-9_-]{11}$');
 
@@ -69,7 +107,7 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     if (uri == null) return;
     final id = _extractVideoId(uri);
     if (id == null) return;
-    ref.read(youtubeSourceProvider).prewarmAudioUrl(id);
+    ref.read(youtubeSourceProvider).prewarmPlaybackAudioUrl(id);
   }
 
   Future<void> _setBrowseActive(
@@ -90,6 +128,33 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
       // Navigation can replace the page while activation is being applied.
       // onLoadStop reinstalls the bridge for the new document.
     }
+  }
+
+  Future<bool> _pauseExpectedBrowserVideo(String videoId) async {
+    final controller = _controller;
+    final currentId =
+        _currentUri == null ? null : _extractVideoId(_currentUri!);
+    if (controller == null || currentId != videoId) return false;
+    try {
+      final result = await controller.callAsyncJavaScript(
+        functionBody: r'''
+          const video = document.querySelector('video');
+          if (!video) return false;
+          try { video.pause(); } catch (_) { return false; }
+          await new Promise(resolve => setTimeout(resolve, 60));
+          return video.paused;
+        ''',
+      );
+      if (result?.value != true) return false;
+      await _setBrowseActive(false);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _pauseBrowserVideo(BrowserPauseRequest request) async {
+    request.complete(await _pauseExpectedBrowserVideo(request.videoId));
   }
 
   Future<void> _resumeBrowserVideo(BrowserResumeRequest request) async {
@@ -128,45 +193,46 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
   }
 
   Future<void> _playCurrentInApp() async {
+    final request = ++_playInAppGeneration;
     final uri = _currentUri;
     if (uri == null) return;
     final id = _extractVideoId(uri);
     if (id == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Open a video first, then tap here')),
-        );
-      }
+      _showBrowserSnackBar(
+        const SnackBar(content: Text('Open a video first, then tap here')),
+      );
       return;
     }
     try {
       final yt = ref.read(youtubeSourceProvider);
-      // Bound the resolve so a slow/failing InnerTube client can't leave
-      // the "Play in MewSify" tap hanging with no feedback — surface a
-      // timeout as a normal error the catch below reports.
+      // Bound the resolve so a slow/failing InnerTube client cannot leave the
+      // handoff waiting indefinitely.
       final track = await yt.getTrack(id).timeout(
             const Duration(seconds: 12),
             onTimeout: () =>
                 throw TimeoutException('Timed out resolving this video'),
           );
-      try {
-        await _controller?.evaluateJavascript(
-          source: "document.querySelector('video')?.pause();",
-        );
-      } catch (_) {}
+      if (!mounted || request != _playInAppGeneration) return;
+
+      // Transfer audible ownership before starting app audio. A best-effort
+      // pause is not sufficient on iOS because WebKit and AVPlayer can then
+      // compete for AVAudioSession.
+      final paused = await _pauseExpectedBrowserVideo(id);
+      if (!mounted || request != _playInAppGeneration) return;
+      if (!paused) {
+        throw StateError('The browser video could not be paused safely');
+      }
+      ref.read(browserActiveProvider.notifier).state = false;
       await ref.read(audioHandlerProvider).playWithAutoplay(track);
+      if (!mounted || request != _playInAppGeneration) return;
       await ref.read(libraryProvider).recordPlay(track);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Playing "${track.title}" in MewSify')),
-        );
-      }
+      _showBrowserSnackBar(
+        SnackBar(content: Text('Playing "${track.title}" in MewSify')),
+      );
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not play: $e')),
-        );
-      }
+      _showBrowserSnackBar(
+        SnackBar(content: Text('Could not play: $e')),
+      );
     }
   }
 
@@ -330,7 +396,7 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     final handoff = ref.read(browserBackgroundHandoffProvider);
     await _setBrowseActive(
       handoff ? false : ref.read(browserActiveProvider),
-      pauseVideo: !handoff,
+      pauseVideo: true,
     );
   }
 
@@ -341,10 +407,13 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
     });
     ref.listen<bool>(browserBackgroundHandoffProvider, (_, handoff) {
       if (handoff) {
-        unawaited(_setBrowseActive(false, pauseVideo: false));
+        unawaited(_setBrowseActive(false));
       } else if (ref.read(browserActiveProvider)) {
         unawaited(_setBrowseActive(true));
       }
+    });
+    ref.listen<BrowserPauseRequest?>(browserPauseRequestProvider, (_, next) {
+      if (next != null) unawaited(_pauseBrowserVideo(next));
     });
     ref.listen<BrowserResumeRequest?>(browserResumeRequestProvider, (_, next) {
       if (next != null) unawaited(_resumeBrowserVideo(next));
@@ -422,7 +491,8 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                 controller.addJavaScriptHandler(
                   handlerName: 'onBrowseVideoPos',
                   callback: (args) {
-                    if (!ref.read(browserActiveProvider) ||
+                    if (!mounted ||
+                        !ref.read(browserActiveProvider) ||
                         ref.read(browserBackgroundHandoffProvider) ||
                         !_isTrustedYouTubeUri(_currentUri) ||
                         args.length < 4 ||
@@ -448,8 +518,12 @@ class _BrowserScreenState extends ConsumerState<BrowserScreen> {
                     // may make native audio yield. Hidden/paused WebViews never
                     // reach this branch, so Home playback remains untouched.
                     final handler = ref.read(audioHandlerProvider);
-                    if (handler.rawPlayer.playing) {
-                      unawaited(handler.pause());
+                    if (handler.playing) {
+                      unawaited(
+                        handler.pause().catchError((Object error) {
+                          debugPrint('[Browser] native pause failed: $error');
+                        }),
+                      );
                     }
                     return null;
                   },

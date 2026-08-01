@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../core/providers.dart';
-import '../../services/audio_handler.dart';
+import '../../services/playback_controller.dart';
 
 /// Native, ad-free video mode — the Demus / YMusic approach.
 ///
@@ -57,6 +57,35 @@ class _VideoViewState extends ConsumerState<VideoView> {
   Future<void>? _syncInFlight;
   bool _switchingRes = false;
   bool _showControls = false;
+  ScaffoldMessengerState? _scaffoldMessenger;
+  bool _contextActive = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _contextActive = true;
+    _scaffoldMessenger = ScaffoldMessenger.maybeOf(context);
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _contextActive = true;
+  }
+
+  @override
+  void deactivate() {
+    _contextActive = false;
+    super.deactivate();
+  }
+
+  void _showVideoSnackBar(SnackBar snackBar) {
+    final messenger = _scaffoldMessenger;
+    if (!_contextActive || messenger == null || !messenger.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(snackBar);
+  }
 
   /// The state owns every video controller. Fullscreen only borrows one while
   /// its tracked route is open; disposal first closes that route and waits for
@@ -130,7 +159,7 @@ class _VideoViewState extends ConsumerState<VideoView> {
     final generation = ++_loadGeneration;
     final requestedVideoId = widget.videoId;
     final handler = ref.read(audioHandlerProvider);
-    final audio = handler.rawPlayer;
+    final audio = handler;
     VideoPlayerController? candidate;
 
     await _suspendSync();
@@ -213,8 +242,7 @@ class _VideoViewState extends ConsumerState<VideoView> {
         _updateVideoPlaying();
         if (retained != null && retained.value.isInitialized) {
           _startSyncLoop(controller: retained, generation: generation);
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
+          _showVideoSnackBar(
             const SnackBar(
               content:
                   Text('Could not change video quality. Please try again.'),
@@ -272,7 +300,7 @@ class _VideoViewState extends ConsumerState<VideoView> {
     int generation,
   ) async {
     if (!_isCurrentController(controller, generation)) return;
-    final audio = ref.read(audioHandlerProvider).rawPlayer;
+    final audio = ref.read(audioHandlerProvider);
 
     if (controller.value.isBuffering) {
       _bufferingTicks++;
@@ -499,6 +527,8 @@ class _VideoViewState extends ConsumerState<VideoView> {
 
   @override
   void dispose() {
+    _contextActive = false;
+    _scaffoldMessenger = null;
     _hideTimer?.cancel();
     _teardown();
     widget.onPositionChange?.call(Duration.zero);
@@ -720,7 +750,7 @@ class _ResChip extends StatelessWidget {
 /// re-download the stream. Tapping anywhere shows / hides controls.
 class _FullscreenVideo extends StatefulWidget {
   final VideoPlayerController controller;
-  final MelodyAudioHandler audioHandler;
+  final PlaybackController audioHandler;
 
   const _FullscreenVideo({
     required this.controller,
@@ -802,7 +832,7 @@ class _FullscreenVideoState extends State<_FullscreenVideo> {
 }
 
 class _FullscreenControls extends StatelessWidget {
-  final MelodyAudioHandler audioHandler;
+  final PlaybackController audioHandler;
   final VoidCallback onClose;
 
   const _FullscreenControls({
@@ -850,14 +880,14 @@ class _FullscreenControls extends StatelessWidget {
 }
 
 class _FullscreenTransport extends StatelessWidget {
-  final MelodyAudioHandler handler;
+  final PlaybackController handler;
   const _FullscreenTransport({required this.handler});
 
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<bool>(
       stream: handler.playingStream,
-      initialData: handler.rawPlayer.playing,
+      initialData: handler.playing,
       builder: (context, snap) {
         final playing = snap.data ?? false;
         return Row(
@@ -895,7 +925,7 @@ class _FullscreenTransport extends StatelessWidget {
 }
 
 class _FullscreenScrubber extends StatefulWidget {
-  final MelodyAudioHandler handler;
+  final PlaybackController handler;
   const _FullscreenScrubber({required this.handler});
 
   @override

@@ -51,6 +51,14 @@ class YouTubeSource {
   final Map<String, Future<String>> _audioInFlight = {};
   final Map<String, int> _audioResolveEpochs = {};
 
+  /// Apple native playback must not reuse the normal best-audio cache because
+  /// that cache commonly contains WebM/Opus. AVAssetReader is intentionally
+  /// restricted to AAC in an MP4 resource, so this path has independent URL
+  /// cache, in-flight, and refresh epochs while still sharing manifests.
+  final Map<String, _CachedUrl> _appleNativeAudioUrlCache = {};
+  final Map<String, Future<String>> _appleNativeAudioInFlight = {};
+  final Map<String, int> _appleNativeAudioResolveEpochs = {};
+
   /// Resolved stream manifests keyed by videoId, plus in-flight dedup.
   ///
   /// Every resolve path (`resolveAudioUrl`, `resolveVideoOnlyUrl`,
@@ -205,6 +213,92 @@ class YouTubeSource {
     throw Exception('No playable audio stream for $videoId');
   }
 
+  /// Resolves a URL suitable for the selected native decoder backend.
+  /// Android accepts the normal best audio stream. iOS uses a separate AAC /
+  /// MP4 cache so a previously resolved WebM/Opus URL can never leak into
+  /// AVAssetReader.
+  Future<String> resolveNativeAudioUrl(
+    String videoId, {
+    bool forceRefresh = false,
+  }) async {
+    if (defaultTargetPlatform != TargetPlatform.iOS) {
+      return resolveAudioUrl(videoId, forceRefresh: forceRefresh);
+    }
+
+    if (forceRefresh) {
+      _appleNativeAudioResolveEpochs[videoId] =
+          (_appleNativeAudioResolveEpochs[videoId] ?? 0) + 1;
+      _appleNativeAudioUrlCache.remove(videoId);
+      _appleNativeAudioInFlight.remove(videoId);
+      _manifestCache.invalidate(videoId);
+    }
+
+    final cached = _freshCachedUrl(_appleNativeAudioUrlCache, videoId);
+    if (cached != null) return cached;
+    final inFlight = _appleNativeAudioInFlight[videoId];
+    if (inFlight != null) return inFlight;
+
+    final epoch = _appleNativeAudioResolveEpochs[videoId] ?? 0;
+    late final Future<String> future;
+    future = () async {
+      var manifest = await _resolveStreams(videoId);
+      var url = _pickAppleNativeAudioUrl(manifest, videoId);
+      var expiresAt = _urlExpiry(url);
+      if (!DateTime.now().isBefore(expiresAt)) {
+        _manifestCache.invalidate(videoId);
+        manifest = await _resolveStreams(videoId);
+        url = _pickAppleNativeAudioUrl(manifest, videoId);
+        expiresAt = _urlExpiry(url);
+      }
+      if (!DateTime.now().isBefore(expiresAt)) {
+        throw Exception(
+            'Resolved native audio URL is already expiring for $videoId');
+      }
+      if ((_appleNativeAudioResolveEpochs[videoId] ?? 0) == epoch) {
+        _appleNativeAudioUrlCache[videoId] =
+            _CachedUrl(url: url, expiresAt: expiresAt);
+      }
+      return url;
+    }();
+
+    _appleNativeAudioInFlight[videoId] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_appleNativeAudioInFlight[videoId], future)) {
+        _appleNativeAudioInFlight.remove(videoId);
+      }
+    }
+  }
+
+  /// Resolve the URL that the active platform playback stack can decode.
+  /// iOS is constrained to AAC/MP4; other platforms retain best-audio
+  /// selection. Both legacy and native handlers use this entry point so a
+  /// WebM/Opus cache entry cannot leak into AVPlayer or AVAssetReader.
+  Future<String> resolvePlaybackAudioUrl(
+    String videoId, {
+    bool forceRefresh = false,
+  }) {
+    return resolveNativeAudioUrl(videoId, forceRefresh: forceRefresh);
+  }
+
+  String _pickAppleNativeAudioUrl(StreamManifest manifest, String videoId) {
+    final audioOnly = manifest.audioOnly
+        .where((stream) => stream.container.name.toLowerCase() == 'mp4')
+        .toList()
+      ..sort((left, right) =>
+          right.bitrate.bitsPerSecond.compareTo(left.bitrate.bitsPerSecond));
+    if (audioOnly.isNotEmpty) return audioOnly.first.url.toString();
+
+    final muxed = manifest.muxed
+        .where((stream) => stream.container.name.toLowerCase() == 'mp4')
+        .toList()
+      ..sort((left, right) =>
+          right.bitrate.bitsPerSecond.compareTo(left.bitrate.bitsPerSecond));
+    if (muxed.isNotEmpty) return muxed.first.url.toString();
+    throw Exception('No AAC/MP4 audio stream is available for $videoId');
+  }
+
   /// Cache no longer than five minutes and never beyond the signed URL's
   /// `expire` timestamp. The safety margin avoids starting playback with a URL
   /// that will expire during native player setup.
@@ -283,10 +377,19 @@ class YouTubeSource {
     return url;
   }
 
-  /// Pre-warm the audio URL cache without waiting for the caller.
-  /// Used by the Browse tab: when the user opens a /watch page we
-  /// kick off resolution immediately, so if they hit background /
-  /// hoist a second later, the URL is already ready.
+  /// Pre-warm the platform-compatible playback URL without waiting. iOS uses
+  /// the separate AAC/MP4 cache; all other platforms use the normal best-audio
+  /// cache.
+  void prewarmPlaybackAudioUrl(String videoId) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      if (_freshCachedUrl(_appleNativeAudioUrlCache, videoId) != null) return;
+      unawaited(resolveNativeAudioUrl(videoId).catchError((_) => ''));
+      return;
+    }
+    prewarmAudioUrl(videoId);
+  }
+
+  /// Pre-warm the unrestricted best-audio cache without waiting.
   void prewarmAudioUrl(String videoId) {
     if (_freshCachedUrl(_audioUrlCache, videoId) != null) return;
     unawaited(resolveAudioUrl(videoId).catchError((_) => ''));
