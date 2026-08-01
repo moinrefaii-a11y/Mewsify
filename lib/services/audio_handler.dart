@@ -133,6 +133,17 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// captured track identity before committing a result.
   int _queueGeneration = 0;
 
+  /// Playback failures are recovered per concrete concat child, not by a
+  /// global timer. This prevents duplicate/delayed native errors from removing
+  /// whichever track happens to be current later.
+  final Set<AudioSource> _recoveryAttemptedSources = <AudioSource>{};
+  final Map<AudioSource, Object> _activeRecoveryGroups =
+      <AudioSource, Object>{};
+  int _playbackIntentGeneration = 0;
+  Future<void>? _activeRecoveryMutation;
+
+  bool get _playbackRecoveryActive => _activeRecoveryGroups.isNotEmpty;
+
   /// Related-track fetches are also shared per generation so transport and
   /// end-of-track callers can await an existing autoplay request.
   final Map<int, Future<void>> _relatedRequestTasks = <int, Future<void>>{};
@@ -181,20 +192,9 @@ class MelodyAudioHandler extends BaseAudioHandler
 
     _eventSub = _player.playbackEventStream.listen(
       _broadcastState,
-      onError: (Object e, StackTrace st) {
-        // Mid-stream error (URL expired, network dropped, DRM).
-        // Debounce: a single failing track can emit several errors in
-        // a row — only act (and only show one message) once per 4 s so
-        // we don't spam "connection issue" or thrash the queue.
-        debugPrint('[Player] mid-stream error: $e');
-        final now = DateTime.now();
-        if (_lastErrorSkip != null &&
-            now.difference(_lastErrorSkip!) < const Duration(seconds: 4)) {
-          return;
-        }
-        _lastErrorSkip = now;
-        errorEvents.add('Skipping unavailable track');
-        _skipBrokenAndAdvance();
+      onError: (Object error, StackTrace stackTrace) {
+        debugPrint('[Player] mid-stream error: $error');
+        _handlePlaybackError(error, stackTrace);
       },
     );
 
@@ -295,6 +295,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   // ---------------------------------------------------------------------
 
   Future<void> setQueue(List<Track> tracks, {int startIndex = 0}) {
+    _playbackIntentGeneration++;
     return _serializeInit((token) async {
       // Reset any in-progress fade so the new queue doesn't start silently
       // on a main player that was ramped toward 0 (with the overlay still
@@ -408,9 +409,15 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// Build an [AudioSource] for a single [Track]. Returns null if the
   /// URL couldn't be resolved (which is common for
   /// geo-blocked / age-restricted / removed videos on YouTube).
-  Future<AudioSource?> _makeSource(Track track) async {
+  Future<AudioSource?> _makeSource(
+    Track track, {
+    bool forceRefresh = false,
+  }) async {
     try {
-      final url = await _yt.resolveAudioUrl(track.sourceVideoId);
+      final url = await _yt.resolveAudioUrl(
+        track.sourceVideoId,
+        forceRefresh: forceRefresh,
+      );
       return AudioSource.uri(
         Uri.parse(url),
         tag: track.toMediaItem(),
@@ -606,28 +613,232 @@ class MelodyAudioHandler extends BaseAudioHandler
     return s;
   }
 
-  Future<void> _skipBrokenAndAdvance() async {
+  void _handlePlaybackError(Object error, StackTrace stackTrace) {
+    final failure = _capturePlaybackFailure();
+    if (failure == null) return;
+
+    // Native players commonly report the same failure more than once. Join the
+    // recovery already associated with this exact concat child.
+    if (_activeRecoveryGroups.containsKey(failure.source)) return;
+
+    final group = Object();
+    _activeRecoveryGroups[failure.source] = group;
+    if (_recoveryAttemptedSources.contains(failure.source)) {
+      unawaited(_skipAfterVerifiedFailure(failure, group));
+      return;
+    }
+
+    _recoveryAttemptedSources.add(failure.source);
+    errorEvents.add('Playback interrupted — retrying…');
+    unawaited(_recoverFailedSource(failure, group));
+  }
+
+  _PlaybackFailure? _capturePlaybackFailure() {
     final concatIndex = _player.currentIndex;
     final queueIndex = _queueIndexForConcat(concatIndex);
-    if (concatIndex == null || queueIndex == null) return;
-
-    _markQueueStructureChanged();
-    try {
-      await _concat.removeAt(concatIndex);
-      _queue.removeAt(queueIndex);
-      if (_queue.isEmpty) {
-        _currentIndex = 0;
-        mediaItem.add(null);
-      } else {
-        _currentIndex = queueIndex.clamp(0, _queue.length - 1);
-      }
-      queue.add(_queue.map((t) => t.toMediaItem()).toList());
-      unawaited(_persistQueue());
-    } catch (_) {}
-
-    if (_concat.length > 0) {
-      await _player.play();
+    if (concatIndex == null || queueIndex == null) return null;
+    if (concatIndex >= _concat.children.length || queueIndex >= _queue.length) {
+      return null;
     }
+
+    final source = _concat.children[concatIndex];
+    if (!identical(_player.sequenceState?.currentSource, source)) return null;
+    return _PlaybackFailure(
+      source: source,
+      track: _queue[queueIndex],
+      concatIndex: concatIndex,
+      queueIndex: queueIndex,
+      queueGeneration: _queueGeneration,
+      intentGeneration: _playbackIntentGeneration,
+      position: _player.position,
+      shouldPlay: _player.playing || playbackState.value.playing,
+    );
+  }
+
+  bool _failureIsCurrent(_PlaybackFailure failure) {
+    if (failure.queueGeneration != _queueGeneration ||
+        failure.intentGeneration != _playbackIntentGeneration ||
+        failure.queueIndex < 0 ||
+        failure.queueIndex >= _queue.length ||
+        failure.concatIndex < 0 ||
+        failure.concatIndex >= _concat.children.length ||
+        !_sameTrackIdentity(_queue[failure.queueIndex], failure.track) ||
+        !identical(_concat.children[failure.concatIndex], failure.source) ||
+        !identical(_player.sequenceState?.currentSource, failure.source)) {
+      return false;
+    }
+    return _player.currentIndex == failure.concatIndex;
+  }
+
+  Future<void> _recoverFailedSource(
+    _PlaybackFailure failure,
+    Object group,
+  ) async {
+    try {
+      await _cancelActiveCrossfade();
+      if (!_failureIsCurrent(failure)) throw const _RecoverySuperseded();
+
+      final replacement = await _makeSource(
+        failure.track,
+        forceRefresh: true,
+      ).timeout(const Duration(seconds: 20));
+      if (replacement == null) {
+        throw Exception('Fresh source resolution failed');
+      }
+      if (!_failureIsCurrent(failure)) throw const _RecoverySuperseded();
+
+      // The replacement belongs to the same one-time attempt. If native code
+      // reports an error while it is being prepared, the active group absorbs
+      // the duplicate and this recovery path performs the verified skip.
+      _recoveryAttemptedSources.add(replacement);
+      _activeRecoveryGroups[replacement] = group;
+
+      var installed = false;
+      await _serializeInit((token) async {
+        final mutationDone = Completer<void>();
+        final mutationFuture = mutationDone.future;
+        _activeRecoveryMutation = mutationFuture;
+        try {
+          if (!_isCurrentRequest(token) || !_failureIsCurrent(failure)) {
+            return;
+          }
+
+          // Insert first so the native playlist never has a gap. The failed
+          // source shifts right; seek to the fresh child, then remove only the
+          // captured failed object.
+          await _concat.insert(failure.concatIndex, replacement);
+          if (!_isCurrentRequest(token) ||
+              failure.queueGeneration != _queueGeneration ||
+              failure.intentGeneration != _playbackIntentGeneration) {
+            await _removeSourceIfPresent(replacement);
+            return;
+          }
+
+          await _player.seek(failure.position, index: failure.concatIndex);
+          if (!_isCurrentRequest(token) ||
+              failure.queueGeneration != _queueGeneration ||
+              failure.intentGeneration != _playbackIntentGeneration ||
+              !identical(
+                _player.sequenceState?.currentSource,
+                replacement,
+              )) {
+            await _removeSourceIfPresent(replacement);
+            return;
+          }
+
+          await _removeSourceIfPresent(failure.source);
+          if (failure.shouldPlay) {
+            await _player.play();
+          } else {
+            await _player.pause();
+          }
+          installed = true;
+        } finally {
+          if (!mutationDone.isCompleted) mutationDone.complete();
+          if (identical(_activeRecoveryMutation, mutationFuture)) {
+            _activeRecoveryMutation = null;
+          }
+        }
+      });
+
+      if (!installed) throw const _RecoverySuperseded();
+      await _verifyRecoveredPlayback(failure, replacement);
+      debugPrint('[Player] refreshed source resumed: ${failure.track.title}');
+    } on _RecoverySuperseded {
+      debugPrint('[Player] recovery superseded by a newer playback action');
+    } catch (error, stackTrace) {
+      debugPrint('[Player] refreshed source failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      if (failure.intentGeneration == _playbackIntentGeneration) {
+        final currentFailure = _capturePlaybackFailure();
+        if (currentFailure != null &&
+            _sameTrackIdentity(currentFailure.track, failure.track)) {
+          await _skipBrokenAndAdvance(currentFailure);
+        }
+      }
+    } finally {
+      _activeRecoveryGroups.removeWhere(
+        (_, activeGroup) => identical(activeGroup, group),
+      );
+      if (_player.playing) _scheduleCrossfade();
+    }
+  }
+
+  Future<void> _verifyRecoveredPlayback(
+    _PlaybackFailure original,
+    AudioSource replacement,
+  ) async {
+    await _player.playerStateStream
+        .firstWhere(
+          (state) =>
+              state.processingState == ProcessingState.ready &&
+              (!original.shouldPlay || state.playing),
+        )
+        .timeout(const Duration(seconds: 8));
+    if (original.intentGeneration != _playbackIntentGeneration ||
+        !identical(_player.sequenceState?.currentSource, replacement)) {
+      throw const _RecoverySuperseded();
+    }
+  }
+
+  Future<void> _skipAfterVerifiedFailure(
+    _PlaybackFailure failure,
+    Object group,
+  ) async {
+    try {
+      await _skipBrokenAndAdvance(failure);
+    } finally {
+      _activeRecoveryGroups.removeWhere(
+        (_, activeGroup) => identical(activeGroup, group),
+      );
+    }
+  }
+
+  Future<void> _removeSourceIfPresent(AudioSource source) async {
+    final index =
+        _concat.children.indexWhere((child) => identical(child, source));
+    if (index >= 0) await _concat.removeAt(index);
+  }
+
+  Future<void> _skipBrokenAndAdvance(_PlaybackFailure failure) async {
+    await _serializeInit((token) async {
+      final mutationDone = Completer<void>();
+      final mutationFuture = mutationDone.future;
+      _activeRecoveryMutation = mutationFuture;
+      try {
+        if (!_isCurrentRequest(token) || !_failureIsCurrent(failure)) return;
+        errorEvents.add('Couldn’t resume this track — skipping');
+
+        _markQueueStructureChanged();
+        try {
+          await _concat.removeAt(failure.concatIndex);
+          if (failure.queueIndex < _queue.length &&
+              _sameTrackIdentity(_queue[failure.queueIndex], failure.track)) {
+            _queue.removeAt(failure.queueIndex);
+          }
+          if (_queue.isEmpty) {
+            _currentIndex = 0;
+            mediaItem.add(null);
+          } else {
+            _currentIndex = failure.queueIndex.clamp(0, _queue.length - 1);
+          }
+          queue.add(_queue.map((t) => t.toMediaItem()).toList());
+          unawaited(_persistQueue());
+        } catch (error) {
+          debugPrint('[Player] failed to remove broken source: $error');
+          return;
+        }
+
+        if (_concat.length > 0 && failure.shouldPlay) {
+          await _player.play();
+        }
+      } finally {
+        if (!mutationDone.isCompleted) mutationDone.complete();
+        if (identical(_activeRecoveryMutation, mutationFuture)) {
+          _activeRecoveryMutation = null;
+        }
+      }
+    });
   }
 
   Future<void> _handleFinalCompletion() async {
@@ -647,6 +858,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   }
 
   Future<void> playWithAutoplay(Track seed) {
+    _playbackIntentGeneration++;
     return _serializeInit((token) async {
       // A fade may be mid-ramp (main player muted, overlay carrying the
       // old "next" track). Reset both players first, or the new song
@@ -761,6 +973,7 @@ class MelodyAudioHandler extends BaseAudioHandler
     _crossfadeWatchdog?.cancel();
     _crossfadeWatchdog =
         Timer.periodic(const Duration(milliseconds: 250), (_) async {
+      if (_playbackRecoveryActive) return;
       if (_crossfading) return;
       if (!_player.playing) return;
       final dur = _player.duration;
@@ -844,7 +1057,9 @@ class MelodyAudioHandler extends BaseAudioHandler
     required int toIndex,
     required int durationSeconds,
   }) async {
-    if (_crossfading || toIndex >= _queue.length) return;
+    if (_playbackRecoveryActive || _crossfading || toIndex >= _queue.length) {
+      return;
+    }
     _crossfading = true;
     _crossfadeWatchdog?.cancel();
 
@@ -852,6 +1067,10 @@ class MelodyAudioHandler extends BaseAudioHandler
     _fadeDebug('firing → "${nextTrack.title}" (${durationSeconds}s)');
 
     await _ensureUpcomingResolved();
+    if (_playbackRecoveryActive) {
+      _crossfading = false;
+      return;
+    }
     final targetConcatIndex = _concatIndexForQueue(toIndex);
     if (targetConcatIndex == null) {
       _fadeDebug('bail: next track not in concat window yet');
@@ -975,6 +1194,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// selected. Routed through the init chain because it rebuilds the
   /// shared concat window.
   Future<void> toggleShuffle() {
+    _playbackIntentGeneration++;
     final enable = !shuffleMode.value;
     shuffleMode.add(enable);
     return _serializeInit((token) async {
@@ -1057,22 +1277,30 @@ class MelodyAudioHandler extends BaseAudioHandler
   // ---------------------------------------------------------------------
 
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() async {
+    await _supersedePlaybackRecovery();
+    await _player.play();
+  }
 
   @override
   Future<void> pause() async {
+    await _supersedePlaybackRecovery();
     await _player.pause();
     unawaited(_persistQueue());
   }
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) async {
+    await _supersedePlaybackRecovery();
+    await _player.seek(position);
+  }
 
   @override
   Future<void> stop() async {
-    // Abort any in-progress crossfade and restore the main player's
-    // volume — otherwise stopping mid-fade (while `_player` is ramped
-    // toward 0) leaves it permanently muted on the next play().
+    await _supersedePlaybackRecovery();
+    // Abort any in-progress crossfade and restore the main player's volume;
+    // otherwise stopping mid-fade (while `_player` is ramped toward 0) leaves
+    // it permanently muted on the next play().
     _crossfading = false;
     _crossfadeWatchdog?.cancel();
     await _player.stop();
@@ -1097,6 +1325,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   /// now-playing item so the mini player disappears. Called when the
   /// user swipes the mini player away.
   Future<void> dismiss() async {
+    await _supersedePlaybackRecovery();
     _crossfading = false;
     _crossfadeWatchdog?.cancel();
     try {
@@ -1122,12 +1351,22 @@ class MelodyAudioHandler extends BaseAudioHandler
   }
 
   bool _isSkipping = false;
-  DateTime? _lastErrorSkip;
+
+  Future<void> _supersedePlaybackRecovery() async {
+    _playbackIntentGeneration++;
+    final mutation = _activeRecoveryMutation;
+    if (mutation != null) {
+      try {
+        await mutation;
+      } catch (_) {}
+    }
+  }
 
   @override
   Future<void> skipToNext() async {
     if (_isSkipping) return;
     _isSkipping = true;
+    await _supersedePlaybackRecovery();
     await _cancelActiveCrossfade();
     try {
       var currentConcatIndex = _player.currentIndex;
@@ -1162,6 +1401,7 @@ class MelodyAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> skipToPrevious() async {
+    await _supersedePlaybackRecovery();
     await _cancelActiveCrossfade();
     if (_player.position > const Duration(seconds: 3)) {
       await _player.seek(Duration.zero);
@@ -1183,6 +1423,7 @@ class MelodyAudioHandler extends BaseAudioHandler
   @override
   Future<void> skipToQueueItem(int index) async {
     if (index < 0 || index >= _queue.length) return;
+    await _supersedePlaybackRecovery();
     await _cancelActiveCrossfade();
     mediaItem.add(_queue[index].toMediaItem());
 
@@ -1394,6 +1635,7 @@ class MelodyAudioHandler extends BaseAudioHandler
       return false;
     }
 
+    _playbackIntentGeneration++;
     var started = false;
     try {
       await _serializeInit((token) async {
@@ -1596,6 +1838,32 @@ class MelodyAudioHandler extends BaseAudioHandler
         sourceVideoId: mediaItem.extras?['videoId'] as String? ?? '',
         addedAt: DateTime.now(),
       );
+}
+
+class _PlaybackFailure {
+  const _PlaybackFailure({
+    required this.source,
+    required this.track,
+    required this.concatIndex,
+    required this.queueIndex,
+    required this.queueGeneration,
+    required this.intentGeneration,
+    required this.position,
+    required this.shouldPlay,
+  });
+
+  final AudioSource source;
+  final Track track;
+  final int concatIndex;
+  final int queueIndex;
+  final int queueGeneration;
+  final int intentGeneration;
+  final Duration position;
+  final bool shouldPlay;
+}
+
+class _RecoverySuperseded implements Exception {
+  const _RecoverySuperseded();
 }
 
 class ProgressData {

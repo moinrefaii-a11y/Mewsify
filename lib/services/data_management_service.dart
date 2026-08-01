@@ -10,7 +10,6 @@ import '../data/models/track.dart';
 
 enum ManagedDataScope {
   imageCache,
-  lyricsCache,
   diagnostics,
   recentSearches,
   listeningHistory,
@@ -46,9 +45,7 @@ class DataManagementSnapshot {
       scopes.firstWhere((item) => item.scope == scope);
 
   int get approximateCacheBytes => scopes
-      .where((item) =>
-          item.scope == ManagedDataScope.imageCache ||
-          item.scope == ManagedDataScope.lyricsCache)
+      .where((item) => item.scope == ManagedDataScope.imageCache)
       .fold(0, (total, item) => total + (item.approximateBytes ?? 0));
 }
 
@@ -57,7 +54,6 @@ class DataManagementSnapshot {
 /// Hive boxes are never opened implicitly. Typed boxes are accessed with the
 /// exact type used at startup so Hive does not reject an already-open box.
 class DataManagementService {
-  static const lyricsBoxName = 'lyrics_cache';
   static const diagnosticsBoxName = 'diagnostics';
   static const recentSearchesBoxName = 'recent_searches';
   static const historyBoxName = 'history';
@@ -67,11 +63,6 @@ class DataManagementService {
     final imageStats = await _inspectImageCache();
     final scopes = <DataScopeStats>[
       imageStats,
-      await _inspectBox(
-        ManagedDataScope.lyricsCache,
-        'Lyrics cache',
-        lyricsBoxName,
-      ),
       await _inspectBox(
         ManagedDataScope.diagnostics,
         'Diagnostics',
@@ -108,7 +99,6 @@ class DataManagementService {
     return before;
   }
 
-  Future<int> clearLyricsCache() => _clearOpenBox(lyricsBoxName);
   Future<int> clearDiagnostics() => _clearOpenBox(diagnosticsBoxName);
   Future<int> clearRecentSearches() => _clearOpenBox(recentSearchesBoxName);
   Future<int> clearListeningHistory() => _clearOpenBox(historyBoxName);

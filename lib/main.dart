@@ -80,9 +80,11 @@ Future<void> main() async {
     Hive.openBox<String>('recent_searches'),
     Hive.openBox<dynamic>('settings'),
     Hive.openBox<dynamic>('listening_stats'),
-    Hive.openBox<dynamic>('lyrics_cache'),
     Hive.openBox<dynamic>('diagnostics'),
   ]);
+  // Lyrics was removed from the product; erase any cache left by an older
+  // installation so upgrades do not retain unused lyric content.
+  await Hive.deleteBoxFromDisk('lyrics_cache');
 
   diagnosticService = DiagnosticService.fromOpenBox();
   dataManagementService = DataManagementService();

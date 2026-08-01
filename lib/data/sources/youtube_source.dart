@@ -49,6 +49,7 @@ class YouTubeSource {
   /// and a concurrent `resolveAudioUrl` for the same track share one
   /// network round-trip instead of racing to fill the cache twice.
   final Map<String, Future<String>> _audioInFlight = {};
+  final Map<String, int> _audioResolveEpochs = {};
 
   /// Resolved stream manifests keyed by videoId, plus in-flight dedup.
   ///
@@ -139,35 +140,48 @@ class YouTubeSource {
     return search('top hits ${DateTime.now().year}', limit: limit);
   }
 
-  /// Resolve a fresh audio-only URL. Tries each InnerTube client in
-  /// turn until one returns a workable audio stream. Result cached for
-  /// 5 minutes so retry loops after a transient failure don't spam the
-  /// resolver with duplicate network calls.
-  Future<String> resolveAudioUrl(String videoId) async {
-    final cached = _audioUrlCache[videoId];
-    if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
-      return cached.url;
+  /// Resolve an audio stream URL. Normal callers share fresh cache/in-flight
+  /// work. Recovery callers use [forceRefresh] to supersede only this video's
+  /// URL and manifest, so an expired signed URL cannot be returned again.
+  Future<String> resolveAudioUrl(
+    String videoId, {
+    bool forceRefresh = false,
+  }) async {
+    if (forceRefresh) {
+      _audioResolveEpochs[videoId] = (_audioResolveEpochs[videoId] ?? 0) + 1;
+      _audioUrlCache.remove(videoId);
+      _audioInFlight.remove(videoId);
+      _manifestCache.invalidate(videoId);
     }
-    // De-dup concurrent resolutions for the same track.
+
+    final cached = _freshCachedUrl(_audioUrlCache, videoId);
+    if (cached != null) return cached;
+
     final inFlight = _audioInFlight[videoId];
     if (inFlight != null) return inFlight;
 
-    final future = () async {
-      final result = await _resolveStreams(videoId);
-      // `_resolveStreams` only guarantees audio-OR-muxed streams. If a
-      // client returned muxed-only, `audioOnly` is empty and
-      // `withHighestBitrate()` would throw on an empty list — fall back to
-      // the best muxed stream instead.
-      final String url;
-      if (result.audioOnly.isNotEmpty) {
-        url = result.audioOnly.withHighestBitrate().url.toString();
-      } else if (result.muxed.isNotEmpty) {
-        url = result.muxed.withHighestBitrate().url.toString();
-      } else {
-        throw Exception('No playable audio stream for $videoId');
+    final epoch = _audioResolveEpochs[videoId] ?? 0;
+    late final Future<String> future;
+    future = () async {
+      var manifest = await _resolveStreams(videoId);
+      var url = _pickAudioUrl(manifest, videoId);
+      var expiresAt = _urlExpiry(url);
+
+      // A cached manifest can outlive the signed URL it contains. Refresh the
+      // manifest once before declaring this track unavailable.
+      if (!DateTime.now().isBefore(expiresAt)) {
+        _manifestCache.invalidate(videoId);
+        manifest = await _resolveStreams(videoId);
+        url = _pickAudioUrl(manifest, videoId);
+        expiresAt = _urlExpiry(url);
       }
-      _audioUrlCache[videoId] =
-          _CachedUrl(url: url, expiresAt: DateTime.now().add(_cacheTtl));
+      if (!DateTime.now().isBefore(expiresAt)) {
+        throw Exception('Resolved audio URL is already expiring for $videoId');
+      }
+
+      if ((_audioResolveEpochs[videoId] ?? 0) == epoch) {
+        _audioUrlCache[videoId] = _CachedUrl(url: url, expiresAt: expiresAt);
+      }
       return url;
     }();
 
@@ -175,8 +189,44 @@ class YouTubeSource {
     try {
       return await future;
     } finally {
-      _audioInFlight.remove(videoId);
+      if (identical(_audioInFlight[videoId], future)) {
+        _audioInFlight.remove(videoId);
+      }
     }
+  }
+
+  String _pickAudioUrl(StreamManifest manifest, String videoId) {
+    if (manifest.audioOnly.isNotEmpty) {
+      return manifest.audioOnly.withHighestBitrate().url.toString();
+    }
+    if (manifest.muxed.isNotEmpty) {
+      return manifest.muxed.withHighestBitrate().url.toString();
+    }
+    throw Exception('No playable audio stream for $videoId');
+  }
+
+  /// Cache no longer than five minutes and never beyond the signed URL's
+  /// `expire` timestamp. The safety margin avoids starting playback with a URL
+  /// that will expire during native player setup.
+  DateTime _urlExpiry(String url) {
+    final now = DateTime.now();
+    final ttlExpiry = now.add(_cacheTtl);
+    final rawExpire = Uri.tryParse(url)?.queryParameters['expire'];
+    final expireSeconds = int.tryParse(rawExpire ?? '');
+    if (expireSeconds == null) return ttlExpiry;
+    final signedExpiry = DateTime.fromMillisecondsSinceEpoch(
+      expireSeconds * 1000,
+      isUtc: true,
+    ).subtract(const Duration(minutes: 1));
+    return signedExpiry.isBefore(ttlExpiry) ? signedExpiry : ttlExpiry;
+  }
+
+  String? _freshCachedUrl(Map<String, _CachedUrl> cache, String key) {
+    final cached = cache[key];
+    if (cached == null) return null;
+    if (DateTime.now().isBefore(cached.expiresAt)) return cached.url;
+    cache.remove(key);
+    return null;
   }
 
   /// Resolve a fresh **video-only** stream URL (ad-free — YouTube's
@@ -192,10 +242,8 @@ class YouTubeSource {
     int preferredHeight = 720,
   }) async {
     final cacheKey = '$videoId:$preferredHeight';
-    final cached = _videoUrlCache[cacheKey];
-    if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
-      return cached.url;
-    }
+    final cached = _freshCachedUrl(_videoUrlCache, cacheKey);
+    if (cached != null) return cached;
     final manifest = await _resolveStreams(videoId);
     final videoOnly = manifest.videoOnly.toList();
     if (videoOnly.isEmpty) {
@@ -231,8 +279,7 @@ class YouTubeSource {
     debugPrint('[YouTubeSource] video-only ${picked.videoQuality.name} '
         '(${picked.container.name}) for $videoId');
     final url = picked.url.toString();
-    _videoUrlCache[cacheKey] =
-        _CachedUrl(url: url, expiresAt: DateTime.now().add(_cacheTtl));
+    _videoUrlCache[cacheKey] = _CachedUrl(url: url, expiresAt: _urlExpiry(url));
     return url;
   }
 
@@ -241,21 +288,14 @@ class YouTubeSource {
   /// kick off resolution immediately, so if they hit background /
   /// hoist a second later, the URL is already ready.
   void prewarmAudioUrl(String videoId) {
-    if (_audioUrlCache[videoId] != null &&
-        DateTime.now().isBefore(_audioUrlCache[videoId]!.expiresAt)) {
-      return;
-    }
+    if (_freshCachedUrl(_audioUrlCache, videoId) != null) return;
     unawaited(resolveAudioUrl(videoId).catchError((_) => ''));
   }
 
   /// Read a cached audio URL without kicking off a resolution.
   /// Returns null if there is no fresh cache entry.
-  String? cachedAudioUrl(String videoId) {
-    final c = _audioUrlCache[videoId];
-    if (c == null) return null;
-    if (DateTime.now().isAfter(c.expiresAt)) return null;
-    return c.url;
-  }
+  String? cachedAudioUrl(String videoId) =>
+      _freshCachedUrl(_audioUrlCache, videoId);
 
   /// Resolve the *lowest*-bitrate audio-only URL for a video. Used for
   /// AutoMix analysis: we only need enough fidelity to detect the beat,

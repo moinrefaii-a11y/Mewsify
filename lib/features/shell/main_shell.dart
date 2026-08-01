@@ -34,16 +34,25 @@ class _MainShellState extends ConsumerState<MainShell>
   // Track which tabs have been visited to defer building until first visit.
   final Set<int> _visited = {0};
 
-  bool _updateChecked = false;
+  Timer? _updateCheckTimer;
+  bool _updateDialogShown = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // Let the native/Flutter splash handoff finish before presenting a modal.
+    // This also avoids spending the one update attempt during cold-start
+    // network initialization.
+    _updateCheckTimer = Timer(
+      const Duration(milliseconds: 1200),
+      () => unawaited(_checkForUpdate()),
+    );
   }
 
   @override
   void dispose() {
+    _updateCheckTimer?.cancel();
     _hoistGeneration++;
     _isForeground = false;
     ref.read(browserBackgroundHandoffProvider.notifier).state = false;
@@ -370,17 +379,32 @@ class _MainShellState extends ConsumerState<MainShell>
     return null;
   }
 
-  void _maybeShowUpdate() {
-    if (_updateChecked) return;
-    _updateChecked = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.listenManual(updateCheckProvider, (_, next) {
-        final info = next.valueOrNull;
-        if (info == null) return;
-        if (UpdateSheet.isDismissed(info.version)) return;
-        if (mounted) UpdateSheet.show(context, info);
-      }, fireImmediately: true);
-    });
+  Future<void> _checkForUpdate() async {
+    if (_updateDialogShown || !mounted) return;
+    const retryDelays = <Duration>[
+      Duration.zero,
+      Duration(seconds: 2),
+      Duration(seconds: 5),
+    ];
+
+    for (var attempt = 0; attempt < retryDelays.length; attempt++) {
+      final delay = retryDelays[attempt];
+      if (delay > Duration.zero) await Future<void>.delayed(delay);
+      if (!mounted || _updateDialogShown) return;
+      if (attempt > 0) ref.invalidate(updateCheckProvider);
+
+      try {
+        final info = await ref.read(updateCheckProvider.future);
+        if (!mounted || info == null || UpdateSheet.isDismissed(info)) return;
+        _updateDialogShown = true;
+        await UpdateSheet.show(context, info);
+        return;
+      } catch (error) {
+        debugPrint('[Update] startup check ${attempt + 1} failed: $error');
+        // Retry only thrown network/API/parse failures. A successful null
+        // result means this installation is already current and returned above.
+      }
+    }
   }
 
   static final List<Widget Function()> _pageBuilders = kIsWeb
@@ -442,8 +466,6 @@ class _MainShellState extends ConsumerState<MainShell>
 
   @override
   Widget build(BuildContext context) {
-    _maybeShowUpdate();
-
     // Surface playback errors as snackbars.
     ref.listen(playerErrorProvider, (_, next) {
       final msg = next.valueOrNull;

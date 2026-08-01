@@ -20,6 +20,8 @@ class AsyncCache<K, V> {
 
   final Map<K, _Entry<V>> _cache = {};
   final Map<K, Future<V>> _inFlight = {};
+  final Map<K, int> _keyEpochs = {};
+  int _clearEpoch = 0;
 
   /// Return the cached value for [key] if still fresh, an already in-flight
   /// computation if one is running, or start [compute] otherwise.
@@ -31,20 +33,37 @@ class AsyncCache<K, V> {
     final inFlight = _inFlight[key];
     if (inFlight != null) return inFlight;
 
-    final future = compute();
-    _inFlight[key] = future;
-    return future.then((value) {
-      _cache[key] = _Entry(value, _clock().add(ttl));
+    final keyEpoch = _keyEpochs[key] ?? 0;
+    final clearEpoch = _clearEpoch;
+    late final Future<V> future;
+    future = Future<V>.sync(compute).then((value) {
+      if ((_keyEpochs[key] ?? 0) == keyEpoch && _clearEpoch == clearEpoch) {
+        _cache[key] = _Entry(value, _clock().add(ttl));
+      }
       return value;
-    }).whenComplete(() => _inFlight.remove(key));
+    }).whenComplete(() {
+      if (identical(_inFlight[key], future)) {
+        _inFlight.remove(key);
+      }
+    });
+    _inFlight[key] = future;
+    return future;
   }
 
-  /// Drop any cached value for [key] (in-flight work is left running).
-  void invalidate(K key) => _cache.remove(key);
+  /// Supersede both cached and in-flight work for [key]. Existing callers can
+  /// still receive the old result, but it cannot repopulate this cache.
+  void invalidate(K key) {
+    _keyEpochs[key] = (_keyEpochs[key] ?? 0) + 1;
+    _cache.remove(key);
+    _inFlight.remove(key);
+  }
 
+  /// Supersede every cached and in-flight computation.
   void clear() {
+    _clearEpoch++;
     _cache.clear();
     _inFlight.clear();
+    _keyEpochs.clear();
   }
 }
 

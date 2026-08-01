@@ -209,21 +209,6 @@ class _DataManagementScreenState extends State<DataManagementScreen> {
                 },
               ),
             ),
-            _scopeCard(
-              ManagedDataScope.lyricsCache,
-              icon: Icons.lyrics_outlined,
-              description: 'Lyrics saved for faster repeat viewing.',
-              actionLabel: 'Clear lyrics',
-              onPressed: () => _clearScope(
-                scope: ManagedDataScope.lyricsCache,
-                title: 'Clear cached lyrics?',
-                message: 'Lyrics will be fetched again when available.',
-                successMessage: 'Lyrics cache cleared',
-                clear: () async {
-                  await _dataService.clearLyricsCache();
-                },
-              ),
-            ),
             const _SectionHeader(
               title: 'Diagnostics',
               subtitle: 'Sanitized events stored only on this device.',
@@ -433,8 +418,6 @@ class _DataManagementScreenState extends State<DataManagementScreen> {
     switch (scope) {
       case ManagedDataScope.imageCache:
         return 'Artwork cache';
-      case ManagedDataScope.lyricsCache:
-        return 'Lyrics cache';
       case ManagedDataScope.diagnostics:
         return 'Diagnostics';
       case ManagedDataScope.recentSearches:

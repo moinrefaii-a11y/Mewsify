@@ -15,7 +15,6 @@ import '../../widgets/marquee_text.dart';
 import '../../widgets/pressable.dart';
 import '../../widgets/track_artwork.dart';
 import 'crossfade_sheet.dart';
-import 'lyrics_sheet.dart';
 import 'queue_sheet.dart';
 import 'sleep_timer_sheet.dart';
 import 'video_view.dart';
@@ -831,19 +830,6 @@ class _ExtrasRow extends ConsumerWidget {
             icon: Icons.multitrack_audio,
             label: 'Crossfade',
             onTap: () => CrossfadeSheet.show(context),
-          ),
-        ),
-        Expanded(
-          child: _ExtraButton(
-            icon: Icons.lyrics_outlined,
-            label: 'Lyrics',
-            onTap: () => showModalBottomSheet<void>(
-              context: context,
-              isScrollControlled: true,
-              useSafeArea: true,
-              backgroundColor: Colors.transparent,
-              builder: (_) => const LyricsSheet(),
-            ),
           ),
         ),
         Expanded(

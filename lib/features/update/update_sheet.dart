@@ -14,19 +14,23 @@ class UpdateSheet extends StatelessWidget {
   static Future<void> show(BuildContext context, UpdateInfo info) {
     return showDialog(
       context: context,
-      barrierDismissible: true,
+      barrierDismissible: false,
       builder: (_) => UpdateSheet(info: info),
     );
   }
 
-  static Future<void> dismissForVersion(String version) async {
+  static String _dismissalPair(UpdateInfo info) =>
+      '${info.currentVersion}->${info.version}';
+
+  static Future<void> dismiss(UpdateInfo info) async {
     final box = Hive.box('settings');
-    await box.put('dismissedUpdateVersion', version);
+    await box.put('dismissedUpdatePair', _dismissalPair(info));
   }
 
-  static bool isDismissed(String version) {
+  static bool isDismissed(UpdateInfo info) {
     if (!Hive.isBoxOpen('settings')) return false;
-    return Hive.box('settings').get('dismissedUpdateVersion') == version;
+    return Hive.box('settings').get('dismissedUpdatePair') ==
+        _dismissalPair(info);
   }
 
   @override
@@ -86,8 +90,8 @@ class UpdateSheet extends StatelessWidget {
                   const SizedBox(height: 8),
                   // Version pill: current → new.
                   Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 5),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                     decoration: BoxDecoration(
                       color: Colors.black.withValues(alpha: 0.22),
                       borderRadius: BorderRadius.circular(20),
@@ -147,7 +151,8 @@ class UpdateSheet extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Padding(
-                                padding: const EdgeInsets.only(top: 6, right: 10),
+                                padding:
+                                    const EdgeInsets.only(top: 6, right: 10),
                                 child: Container(
                                   width: 6,
                                   height: 6,
@@ -185,7 +190,7 @@ class UpdateSheet extends StatelessWidget {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
-                        await dismissForVersion(info.version);
+                        await dismiss(info);
                         if (context.mounted) Navigator.pop(context);
                       },
                       style: OutlinedButton.styleFrom(
@@ -227,8 +232,7 @@ class UpdateSheet extends StatelessWidget {
                         } else {
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
-                              content:
-                                  Text('Could not open the download link'),
+                              content: Text('Could not open the download link'),
                             ),
                           );
                         }

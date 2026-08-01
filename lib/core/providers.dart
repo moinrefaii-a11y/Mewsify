@@ -273,8 +273,8 @@ final videoModeProvider = StateProvider<bool>((ref) => false);
 /// playback. The embed is a black box — we just track on/off here.)
 final videoPlayingProvider = StateProvider<bool>((ref) => false);
 
-/// Result of the GitHub-based update check. Emits null when we're on
-/// the latest version or the check failed silently.
+/// Result of the GitHub-based update check. Emits null only when this build is
+/// current; request/API failures surface so MainShell can retry after startup.
 final updateCheckProvider = FutureProvider<UpdateInfo?>((ref) async {
   return UpdateService().check();
 });

@@ -13,26 +13,44 @@ class UpdateService {
 
   Future<UpdateInfo?> check() async {
     try {
-      final res = await http
-          .get(Uri.parse(_api), headers: {'Accept': 'application/vnd.github+json'})
-          .timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) return null;
-      final data = json.decode(res.body) as Map<String, dynamic>;
-      final tag = (data['tag_name'] as String?)?.replaceFirst('v', '') ?? '';
-      if (tag.isEmpty) return null;
+      final res = await http.get(
+        Uri.parse(_api),
+        headers: const {
+          'Accept': 'application/vnd.github+json',
+          'User-Agent': 'MewSify-Android-Updater',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      ).timeout(const Duration(seconds: 8));
+      if (res.statusCode != 200) {
+        throw UpdateCheckException(
+          'GitHub Releases returned HTTP ${res.statusCode}.',
+        );
+      }
+      final decoded = json.decode(res.body);
+      if (decoded is! Map) {
+        throw const UpdateCheckException('GitHub returned invalid data.');
+      }
+      final data = Map<String, dynamic>.from(decoded);
+      final tag = (data['tag_name'] as String?)
+              ?.replaceFirst(RegExp(r'^v', caseSensitive: false), '') ??
+          '';
+      if (tag.isEmpty) {
+        throw const UpdateCheckException('Release tag is missing.');
+      }
 
       final info = await PackageInfo.fromPlatform();
       final current = info.version;
       if (!_isNewer(tag, current)) return null;
 
-      // Find the APK asset.
       String? apkUrl;
-      final assets = data['assets'] as List?;
-      if (assets != null) {
-        for (final a in assets) {
-          final name = a['name']?.toString() ?? '';
+      final assets = data['assets'];
+      if (assets is List) {
+        for (final rawAsset in assets) {
+          if (rawAsset is! Map) continue;
+          final asset = Map<String, dynamic>.from(rawAsset);
+          final name = asset['name']?.toString() ?? '';
           if (name.toLowerCase().endsWith('.apk')) {
-            apkUrl = a['browser_download_url']?.toString();
+            apkUrl = asset['browser_download_url']?.toString();
             break;
           }
         }
@@ -46,9 +64,11 @@ class UpdateService {
             'https://github.com/moinrefaii-a11y/Mewsify/releases/latest',
         apkUrl: apkUrl,
       );
-    } catch (e) {
-      debugPrint('[Update] check failed: $e');
-      return null;
+    } on UpdateCheckException {
+      rethrow;
+    } catch (error) {
+      debugPrint('[Update] check failed: $error');
+      throw UpdateCheckException('Could not check for updates: $error');
     }
   }
 
@@ -66,11 +86,17 @@ class UpdateService {
     return false;
   }
 
-  List<int> _parts(String v) => v
-      .split(RegExp(r'[.+\-]'))
-      .map(int.tryParse)
-      .whereType<int>()
-      .toList();
+  List<int> _parts(String v) =>
+      v.split(RegExp(r'[.+\-]')).map(int.tryParse).whereType<int>().toList();
+}
+
+class UpdateCheckException implements Exception {
+  const UpdateCheckException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 class UpdateInfo {
